@@ -54,6 +54,20 @@ export function writeDraft(sessionId: string, text: string): void {
 
 /* --------------------------------- misc --------------------------------- */
 
+/** Human label for a session: pi's name, else the project directory, else
+ * a short id. Raw UUIDs are unreadable in a list. */
+export function sessionLabel(s: {
+  name?: string | null;
+  cwd?: string | null;
+  native_id?: string | null;
+  id: string;
+}): string {
+  if (s.name) return s.name;
+  const dir = s.cwd ? s.cwd.replace(/\/+$/, "").split("/").pop() : "";
+  if (dir) return dir;
+  return (s.native_id || s.id).slice(0, 12);
+}
+
 export function relTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const t = Date.parse(iso);

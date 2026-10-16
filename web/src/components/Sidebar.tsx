@@ -1,8 +1,13 @@
 import { useMemo, useState } from "react";
-import type { Installation, SessionSummary } from "../types";
-import { Badge, Button, Dot, Input, cx } from "./ui";
+import type { Installation, Runtime, SessionSummary } from "../types";
+import { Badge, Dot, Input, cx } from "./ui";
 import { api, errMsg } from "../lib/api";
-import { relTime } from "../lib/util";
+import { relTime, sessionLabel } from "../lib/util";
+
+// Runtimes quit all the time (pi windows close). Keep a row visible for a
+// while after the last heartbeat instead of blinking it away instantly.
+const RECENT_MS = 30 * 60_000;
+const recentlySeen = (iso?: string | null) => !!iso && Date.now() - Date.parse(iso) < RECENT_MS;
 
 function StateChip({ session }: { session: SessionSummary }) {
   if (session.state === "active") return <Badge tone="green">active</Badge>;
@@ -101,58 +106,50 @@ export default function Sidebar({
 }) {
   const [q, setQ] = useState("");
 
-  const byInstall = useMemo(() => {
-    const map = new Map<string, SessionSummary[]>();
-    for (const s of sessions) {
-      const list = map.get(s.installation_id) ?? [];
-      list.push(s);
-      map.set(s.installation_id, list);
-    }
-    for (const list of map.values()) {
-      // Stable order: active first, then by name. Sorting by recency made
-      // rows leap around on every streamed event, which is unusable when
-      // several sessions run at once. Name and active-state change rarely.
-      const label = (s: SessionSummary) => (s.name || s.native_id || s.id).toLowerCase();
-      list.sort((a, b) => Number(b.active) - Number(a.active) || label(a).localeCompare(label(b)));
-    }
-    return map;
-  }, [sessions]);
-
   const needle = q.trim().toLowerCase();
   const match = (s: SessionSummary) =>
     !needle ||
     (s.name ?? "").toLowerCase().includes(needle) ||
+    sessionLabel(s).toLowerCase().includes(needle) ||
     (s.cwd ?? "").toLowerCase().includes(needle) ||
     (s.machine_name ?? "").toLowerCase().includes(needle) ||
     (s.model ?? "").toLowerCase().includes(needle);
 
+  // Sessions are the primary list; machines are thin section headers over
+  // them. Installation/runtime plumbing is collapsed behind a details line -
+  // it exists for debugging, not for navigation.
   const groups = useMemo(() => {
-    const byMachine = new Map<string, Installation[]>();
-    for (const i of installations) {
-      const key = i.machine_name || i.id;
-      const list = byMachine.get(key) ?? [];
-      list.push(i);
-      byMachine.set(key, list);
+    type G = { machine: string; sessions: SessionSummary[]; insts: Installation[] };
+    const map = new Map<string, G>();
+    const g = (machine: string): G => {
+      let e = map.get(machine);
+      if (!e) {
+        e = { machine, sessions: [], insts: [] };
+        map.set(machine, e);
+      }
+      return e;
+    };
+    for (const i of installations) g(i.machine_name || "unknown").insts.push(i);
+    for (const s of sessions) {
+      if (match(s)) g(s.machine_name || "unknown").sessions.push(s);
     }
-    const out: Array<{ machine: string; live: boolean; list: Installation[]; count: number }> = [];
-    for (const [machine, list] of byMachine) {
-      const live = list.some((i) => (i.runtimes ?? []).some((r) => r.connected));
-      const count = list.reduce((n, i) => n + (byInstall.get(i.id) ?? []).filter(match).length, 0);
-      if (needle && count === 0) continue;
-      out.push({ machine, live, list, count });
+    const out: Array<G & { live: boolean; runtimes: Runtime[] }> = [];
+    for (const e of map.values()) {
+      const runtimes = e.insts
+        .flatMap((i) => i.runtimes ?? [])
+        .filter((r) => r.connected || recentlySeen(r.last_heartbeat_at));
+      if (e.sessions.length === 0 && runtimes.length === 0) continue;
+      // Stable order: active first, then by readable label. Sorting by
+      // recency made rows leap around on every streamed event.
+      e.sessions.sort(
+        (a, b) => Number(b.active) - Number(a.active) || sessionLabel(a).localeCompare(sessionLabel(b)),
+      );
+      out.push({ ...e, live: runtimes.some((r) => r.connected), runtimes });
     }
-    // Purely alphabetical: a live-first order made whole machine groups hop
-    // when their last runtime blinked offline/online. The Dot already shows
-    // liveness in place.
     out.sort((a, b) => a.machine.localeCompare(b.machine));
     return out;
-  }, [installations, byInstall, needle]);
-
-  const orphanSessions = sessions.filter(
-    (s) =>
-      !installations.some((i) => i.id === s.installation_id) &&
-      (!needle || match(s)),
-  );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, installations, needle]);
 
   return (
     <div className={cx("flex min-h-0 flex-col bg-zinc-50 dark:bg-zinc-900/60", className)}>
@@ -165,7 +162,7 @@ export default function Sidebar({
         />
       </div>
       <nav className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
-        {groups.length === 0 && orphanSessions.length === 0 ? (
+        {groups.length === 0 ? (
           <p className="px-2 py-3 text-xs text-zinc-500">
             {installations.length === 0
               ? "No installations yet — create a token to connect a Pi machine."
@@ -173,105 +170,76 @@ export default function Sidebar({
           </p>
         ) : null}
 
-        {groups.map((g) => (
-          <section key={g.machine} className="mb-3">
+        {groups.map((grp) => (
+          <section key={grp.machine} className="mb-3">
             <header className="flex items-center gap-1.5 px-1.5 py-1">
-              <Dot live={g.live} />
+              <Dot live={grp.live} />
               <span className="mono truncate text-[11px] font-semibold tracking-wide uppercase">
-                {g.machine}
+                {grp.machine}
               </span>
-              <span className="meta ml-auto">{g.count}</span>
-            </header>
-
-            {g.list.map((inst) => {
-              // Connected runtimes plus recently-seen ones (30 min): rows for
-              // a laptop's pi processes that quit a moment ago must not blink
-              // away; older history stays out of sight but in the DB.
-              const RECENT_MS = 30 * 60_000;
-              const recentlySeen = (iso?: string | null) =>
-                !!iso && Date.now() - Date.parse(iso) < RECENT_MS;
-              const runtimes = (inst.runtimes ?? []).filter((r) => r.connected || recentlySeen(r.last_heartbeat_at));
-              const sessionsFor = (byInstall.get(inst.id) ?? []).filter(match);
-              return (
-                <div key={inst.id} className="mb-1">
-                  {runtimes.length > 0 ? (
-                    <div className="mono flex flex-wrap items-center gap-x-2 px-1.5 py-0.5 text-[10px] text-zinc-500">
-                      {runtimes.map((r) => (
-                        <span key={r.runtime_id} className="inline-flex items-center gap-1">
-                          <Dot live={r.connected} />
-                          <span className="truncate">
-                            {r.runtime_id.slice(0, 8)} · pi {r.pi_version ?? "?"} ·{" "}
-                            {relTime(r.last_heartbeat_at)}
-                          </span>
-                          {r.gap ? <span title="history gap">⚠️</span> : null}
+              {grp.runtimes.length > 0 ? (
+                <details className="ml-auto">
+                  <summary className="meta cursor-pointer select-none list-none">
+                    {grp.runtimes.length}rt{grp.runtimes.some((r) => r.gap) ? " ⚠️" : ""}
+                  </summary>
+                  <div className="mono absolute right-2 z-20 mt-0.5 flex min-w-[14rem] flex-col gap-0.5 rounded-md border border-zinc-300 bg-zinc-100 p-1.5 text-[10px] shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+                    {grp.runtimes.map((r) => (
+                      <span key={r.runtime_id} className="inline-flex items-center gap-1">
+                        <Dot live={r.connected} />
+                        <span className="truncate">
+                          {r.runtime_id.slice(0, 8)} · pi {r.pi_version ?? "?"} ·{" "}
+                          {relTime(r.last_heartbeat_at)}
                         </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="meta px-1.5">
-                      {inst.revoked_at ? "revoked" : "no runtime connected"} ·{" "}
-                      {relTime(inst.last_seen_at)}
-                    </div>
-                  )}
-
-                  {sessionsFor.map((s) => (
-                    <div key={s.id} className="group relative">
-                      <RowActions session={s} onDone={onRefresh} />
-                    <button
-                      onClick={() => onSelect(s.id)}
-                      aria-current={selectedId === s.id}
-                      className={cx(
-                        "block w-full rounded-md px-1.5 py-1 text-left",
-                        selectedId === s.id
-                          ? "bg-indigo-500/10 ring-1 ring-indigo-500/40 ring-inset"
-                          : "hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70",
-                      )}
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px]">{s.name || s.native_id || s.id}</span>
-                        {s.gap ? (
-                          <span title="history incomplete" className="text-amber-500">
-                            ⚠️
-                          </span>
-                        ) : null}
-                        {s.archived ? <Badge tone="zinc">archived</Badge> : null}
+                        {r.gap ? <span title="history gap">⚠️</span> : null}
                       </span>
-                      <span className="mt-0.5 flex flex-wrap items-center gap-1">
-                        <StateChip session={s} />
-                        {s.pending_commands > 0 ? (
-                          <Badge tone="indigo">{s.pending_commands} queued</Badge>
-                        ) : null}
-                        <span className="meta truncate">{s.model || "—"}</span>
-                      </span>
-                    </button>
-                    </div>
-                  ))}
-                </div>
-              );
-            })}
-          </section>
-        ))}
-
-        {orphanSessions.length > 0 ? (
-          <section className="mb-3">
-            <header className="px-1.5 py-1">
-              <span className="mono text-[11px] font-semibold uppercase">Other sessions</span>
+                    ))}
+                    {grp.insts.some((i) => i.revoked_at) ? <span>token revoked</span> : null}
+                  </div>
+                </details>
+              ) : (
+                <span className="meta ml-auto">{grp.sessions.length}</span>
+              )}
             </header>
-            {orphanSessions.map((s) => (
+
+            {grp.sessions.length === 0 ? (
+              <div className="meta px-1.5">connected, no sessions</div>
+            ) : null}
+
+            {grp.sessions.map((s) => (
               <div key={s.id} className="group relative">
                 <RowActions session={s} onDone={onRefresh} />
-                <Button
-                  variant="ghost"
-                  className="block w-full justify-start"
+                <button
                   onClick={() => onSelect(s.id)}
+                  aria-current={selectedId === s.id}
+                  title={s.cwd ?? s.native_id}
+                  className={cx(
+                    "block w-full rounded-md px-1.5 py-1 text-left",
+                    selectedId === s.id
+                      ? "bg-indigo-500/10 ring-1 ring-indigo-500/40 ring-inset"
+                      : "hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70",
+                  )}
                 >
-                  <span className="truncate">{s.name || s.native_id}</span>
-                  <StateChip session={s} />
-                </Button>
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate text-[13px]">{sessionLabel(s)}</span>
+                    {s.gap ? (
+                      <span title="history incomplete" className="text-amber-500">
+                        ⚠️
+                      </span>
+                    ) : null}
+                    {s.archived ? <Badge tone="zinc">archived</Badge> : null}
+                  </span>
+                  <span className="mt-0.5 flex flex-wrap items-center gap-1">
+                    <StateChip session={s} />
+                    {s.pending_commands > 0 ? (
+                      <Badge tone="indigo">{s.pending_commands} queued</Badge>
+                    ) : null}
+                    <span className="meta truncate">{s.model || "—"}</span>
+                  </span>
+                </button>
               </div>
             ))}
           </section>
-        ) : null}
+        ))}
       </nav>
     </div>
   );

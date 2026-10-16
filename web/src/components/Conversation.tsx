@@ -5,7 +5,7 @@ import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
 import type { EventRow, SessionSummary } from "../types";
 import { Badge, Button, Collapsible, CopyButton, Spinner, cx } from "./ui";
-import { fmtTime, relTime } from "../lib/util";
+import { fmtTime, relTime, sessionLabel } from "../lib/util";
 
 const PAGE = 200;
 
@@ -122,7 +122,7 @@ export default function Conversation({
       <header className="shrink-0 border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
         <div className="flex items-baseline gap-2">
           <h1 className="truncate text-sm font-semibold">
-            {session.name || session.native_id || "session"}
+            {sessionLabel(session)}
           </h1>
           <Badge tone={session.state === "active" ? "green" : session.state === "offline" ? "amber" : "zinc"}>
             {session.state}
