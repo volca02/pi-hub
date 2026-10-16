@@ -152,6 +152,8 @@ pub struct SessionSummaryOut {
     pub last_event_at: Option<String>,
     pub gap: bool,
     pub pending_commands: i64,
+    /// agent presence (busy flag from stamped agent.state; chain runtimes)
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -239,6 +241,21 @@ pub struct HelloIn {
     pub installation_id: Option<String>,
     #[serde(default)]
     pub active_session: Option<ActiveSessionIn>,
+    /// Chain sync v2 (docs/sync-diff-design.md): ref advertisement. Present
+    /// and non-empty => this runtime syncs by fast-forward entry push and
+    /// the server must not use the legacy snapshot/gap machinery for it.
+    #[serde(default)]
+    pub chain: Option<Vec<ChainRef>>,
+}
+
+/// One advertised session ref: git-style tip id + entry count.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChainRef {
+    pub native_id: String,
+    #[serde(default)]
+    pub tip: Option<String>,
+    #[serde(default)]
+    pub count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

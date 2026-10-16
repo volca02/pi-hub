@@ -17,12 +17,12 @@ const MAX_SNAPSHOT_MESSAGES = 400;
 const MAX_SNAPSHOT_TEXT = 8 * 1024;
 const MAX_SNAPSHOT_TOTAL = 6 * 1024 * 1024;
 
-function truncate(s: string, max: number): string {
+export function truncate(s: string, max: number): string {
   if (s.length <= max) return s;
   return s.slice(0, max) + "...[truncated]";
 }
 
-function textOf(content: unknown): string {
+export function textOf(content: unknown): string {
   try {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -41,7 +41,7 @@ function textOf(content: unknown): string {
   return "";
 }
 
-function thinkingOf(content: unknown): string | undefined {
+export function thinkingOf(content: unknown): string | undefined {
   try {
     if (Array.isArray(content)) {
       const parts: string[] = [];
@@ -78,7 +78,7 @@ function toolCallsOf(content: unknown): Array<{ id: string; name: string; argume
   return out;
 }
 
-function roleOf(msg: AgentMessageT | undefined): "user" | "assistant" | "toolResult" | "other" {
+export function roleOf(msg: AgentMessageT | undefined): "user" | "assistant" | "toolResult" | "other" {
   const r = (msg as { role?: unknown } | undefined)?.role;
   if (r === "user" || r === "assistant" || r === "toolResult") return r;
   return "other";
@@ -198,14 +198,14 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
   pi.on(
     "session_compact",
     safe("session_compact", (event, ctx) => {
-      // Compaction changes the authoritative history: mark the boundary and
-      // refresh snapshot via resync. A real `history.gap` would claim data
-      // loss, which did not happen - the transcript was rewritten on purpose.
+      // Compaction rewrites the branch on purpose: the chain grows a
+      // session.compact marker and the new range is pushed like any other
+      // entry. No resync flag, no snapshot: the chain IS the repair.
       lc.captureContext(ctx);
       lc.bindSessionManager(ctx.sessionManager);
       const reason = (event as { reason?: string } | undefined)?.reason ?? "manual";
       lc.enqueue("session.compact", { reason });
-      lc.outbox.resyncRequired = true;
+      lc.reconcileChain("compaction");
     }),
   );
 
@@ -252,6 +252,8 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     safe("agent_end", (_event, ctx) => {
       lc.captureContext(ctx);
       lc.setBusy(false);
+      // The turn's entries are appended: push whatever the hub lacks.
+      lc.reconcileChain("agent_end");
     }),
   );
 
@@ -260,6 +262,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     safe("agent_settled", (_event, ctx) => {
       lc.captureContext(ctx);
       lc.setBusy(false);
+      lc.reconcileChain("agent_settled");
     }),
   );
 

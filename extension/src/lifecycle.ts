@@ -20,14 +20,12 @@ import { hostname as osHostname } from "node:os";
 import { loadConfig, type LoadedConfig } from "./config.ts";
 import { ConnectionWorker, type TickHandle, type WebSocketFactory } from "./connection.ts";
 import { Outbox, type OutboxRecord } from "./outbox.ts";
-import { buildSnapshot } from "./events.ts";
+import { ChainIndex, type ChainEntryOut } from "./chain.ts";
 import { CommandExecutor, Dispatch } from "./dispatch.ts";
-import { classOf, frameByteLength } from "./protocol.ts";
+import { classOf, frameByteLength, type ChainCheckFrame } from "./protocol.ts";
 import type {
   CommandExecuteFrame,
   CommandStatusValue,
-  HistoryMessage,
-  OutboxEvent,
   SessionMetaFrame,
 } from "./protocol.ts";
 import { StatusStore } from "./status.ts";
@@ -89,6 +87,16 @@ export class Lifecycle {
   private model: string | undefined;
   private thinkingLevel: string | undefined;
   private pi: ExtensionAPIT | null = null;
+  // ---- chain sync state (docs/sync-diff-design.md) ----
+  private chainIndex: ChainIndex | null = null;
+  /** native_id -> last known server ref (from check/ack, or assumed from the
+   * hello advertisement when the server stayed silent). */
+  private serverTips = new Map<string, string | null>();
+  private chainQueue: { base: string | null; entries: ChainEntryOut[] }[] = [];
+  private chainRetries = 0;
+  private haveRounds = 0;
+  private reconcileTimer: TickHandle | null = null;
+  private presenceStamp = 0;
   private readonly nowFn: () => number;
   private readonly logf: (msg: string) => void;
 
@@ -127,6 +135,7 @@ export class Lifecycle {
       /* context shape guard: snapshots stay unavailable, everything else works */
     }
     this.refreshConfig();
+    this.refreshChainIndex();
     // Start asynchronously - never block the handler on the network.
     queueMicrotask(() => {
       if (this.gen !== gen) return;
@@ -202,6 +211,15 @@ export class Lifecycle {
     }
     this.sendBuffer.length = 0;
     this.connectedSince = null;
+    // In-flight chain chunks die with the worker: the next hello re-drives
+    // negotiation from the ref advertisement.
+    this.chainQueue = [];
+    this.chainRetries = 0;
+    this.haveRounds = 0;
+    if (this.reconcileTimer) {
+      this.reconcileTimer.cancel();
+      this.reconcileTimer = null;
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -290,25 +308,12 @@ export class Lifecycle {
       }),
       sendBuffer: this.sendBuffer,
       pumpOutbox: () => this.outbox.drain(this.sendBuffer, 256, 512 * 1024),
-      buildSnapshot: async (reason, maxBytes) => this.buildSnapshot(reason, maxBytes),
-      enqueueSnapshot: (payload: unknown) => {
-        // The snapshot is the repair path for a held server cursor: it goes to
-        // the FRONT of the send buffer so it can pass a stalled canonical
-        // (via the outbox it would queue behind the very record that is stuck).
-        const ev: OutboxEvent = {
-          kind: "history.snapshot",
-          class: "canonical",
-          payload: (payload ?? { messages: [] }) as Record<string, unknown>,
-        };
-        let bytes: number;
-        try {
-          bytes = frameByteLength(JSON.stringify(ev));
-        } catch {
-          return; // non-serializable: drop defensively, resync stays armed
-        }
-        this.sendBuffer.unshift({ ev, bytes });
-        this.outbox.markResyncHandled();
-        this.updatePending();
+      // Chain runtime: no snapshot builder -> every legacy snapshot path in
+      // the worker is inert; durability lives in the entry chain.
+      helloRefs: () => this.helloRefs(),
+      onChain: (frame) => {
+        if (this.gen !== gen) return;
+        this.onChainFrame(frame as ChainCheckFrame | { type: "chain.ack" | "chain.reject"; native_id: string; server_tip: string | null; tip?: string; reason?: string });
       },
       onCommand: (frame) => {
         if (this.gen !== gen) return;
@@ -368,41 +373,191 @@ export class Lifecycle {
     }
   }
 
-  /**
-   * Build a history snapshot via the session manager bound in this generation.
-   * The payload is guaranteed to serialize within `maxBytes`: the builder caps
-   * every field by the budget, and we then drop oldest messages (keeping the
-   * most recent tail) until the serialization fits. A snapshot that cannot
-   * ever fit one frame must never be produced - the worker treats oversized
-   * frames as a resync signal, and an unshrinkable payload would be a loop.
-   */
-  private async buildSnapshot(reason: "gap" | "cold" | "resync", maxBytes: number): Promise<unknown | null> {
-    void reason;
-    const sm = this.sessionManagerRef;
-    if (!sm) {
-      this.setLastError("snapshot requested but no session manager bound");
-      return null;
-    }
-    const budget = Math.max(1024, Math.floor(maxBytes));
+  // -------------------------------------------------------------------------
+  // chain sync (docs/sync-diff-design.md): refs, negotiation, fast-forward push
+  // -------------------------------------------------------------------------
+
+  /** Rebuild the plain chain index from the bound session manager. Bounded:
+   * one getBranch() walk per call, pure mapping, never async. */
+  private refreshChainIndex(): void {
     try {
-      const snap = buildSnapshot(sm, this.model, this.thinkingLevel, budget);
-      let messages: HistoryMessage[] = snap.messages;
-      for (;;) {
-        const payload = messages === snap.messages ? snap : { ...snap, messages };
-        let size: number;
-        try {
-          size = frameByteLength(JSON.stringify(payload));
-        } catch {
-          return { messages: [] };
-        }
-        if (size <= budget || messages.length === 0) return payload;
-        const drop = Math.max(1, Math.floor(messages.length / 4));
-        messages = messages.slice(drop);
+      const sm = this.sessionManagerRef;
+      if (!sm) {
+        this.chainIndex = null;
+        return;
       }
-    } catch (e) {
-      this.setLastError(`snapshot: ${(e as Error).message}`);
-      return null;
+      this.chainIndex = ChainIndex.fromBranch(sm.getBranch());
+    } catch {
+      this.chainIndex = null;
     }
+  }
+
+  /** Ref advertisement for hello. Also seeds the assumed server ref: a
+   * connected server that does not answer with chain.check agrees. */
+  private helloRefs(): import("./protocol.ts").ChainRefFrame[] | null {
+    const native = this.session?.native_id;
+    if (!native) return null;
+    if (!this.chainIndex) this.refreshChainIndex();
+    const tip = this.chainIndex?.tip ?? null;
+    const count = this.chainIndex?.count ?? 0;
+    if (!this.serverTips.has(native)) this.serverTips.set(native, tip);
+    return [{ native_id: native, tip, count }];
+  }
+
+  /** Debounced reconcile trigger (agent_end, compaction, outbox pressure). */
+  reconcileChain(reason: string): void {
+    if (this.reconcileTimer) return; // coalesce bursts
+    const gen = this.gen;
+    this.reconcileTimer = {
+      cancel: () => clearTimeout(this.reconcileTimerId),
+    };
+    this.reconcileTimerId = setTimeout(() => {
+      this.reconcileTimerId = undefined;
+      this.reconcileTimer = null;
+      if (this.gen !== gen) return;
+      this.doReconcile(reason);
+    }, 400);
+    if (typeof (this.reconcileTimerId as unknown as { unref?: () => void }).unref === "function") {
+      (this.reconcileTimerId as unknown as { unref: () => void }).unref();
+    }
+  }
+  private reconcileTimerId: ReturnType<typeof setTimeout> | undefined;
+
+  private doReconcile(reason: string): void {
+    void reason;
+    this.refreshChainIndex();
+    const native = this.session?.native_id;
+    const idx = this.chainIndex;
+    if (!native || !idx || !this.worker) return;
+    if (this.chainQueue.length > 0) return; // flush continues on its own acks
+    const st = this.serverTips.get(native);
+    if (st === undefined) return; // no negotiation baseline yet; hello will drive it
+    if (st === idx.tip) return; // in sync
+    this.negotiate(native, st, idx);
+  }
+
+  /** Decide what to push for (server_tip, local tip), walking parents when
+   * the server's tip is not in our chain (git's have-list negotiation). */
+  private negotiate(native: string, serverTip: string | null, idx: ChainIndex): void {
+    const range = idx.rangeAfter(serverTip);
+    if (range !== null) {
+      this.haveRounds = 0;
+      this.startPush(native, serverTip, range);
+      return;
+    }
+    // Server holds a commit we do not have (foreign runtime wrote it, or a
+    // pre-chain generation): answer with our tip-first have list and let the
+    // server name the deepest shared entry. Bounded rounds, then full push.
+    if (serverTip !== null && this.haveRounds < 2) {
+      this.haveRounds++;
+      const sent = this.worker?.sendRawFrame({
+        v: 1,
+        type: "chain.have",
+        runtime_id: this.runtimeId,
+        native_id: native,
+        ids: idx.haveWalk(64),
+      });
+      if (!sent) this.chainQueue = [];
+      return;
+    }
+    this.haveRounds = 0;
+    const all = idx.rangeAfter(null);
+    if (all) this.startPush(native, null, all);
+  }
+
+  private startPush(native: string, base: string | null, range: ChainEntryOut[]): void {
+    if (range.length === 0) {
+      // In sync after negotiation (server ahead only in ids we lack -> a
+      // check with our own tip): nothing to send.
+      return;
+    }
+    const frameBudget = this.worker?.frameBudget ?? 262144;
+    // Keep the envelope headroom (envelope + session meta + escaping) and
+    // never exceed what the server frame check will accept.
+    const budget = Math.max(
+      1024,
+      Math.min(Math.floor(frameBudget * 0.8), Math.floor(frameBudget * 0.6) - 512),
+    );
+    const chunks = ChainIndex.chunk(range, budget);
+    this.chainQueue = [];
+    let curBase = base;
+    for (const c of chunks) {
+      this.chainQueue.push({ base: curBase, entries: c });
+      curBase = c[c.length - 1].entry_id;
+    }
+    this.flushChain();
+  }
+
+  private flushChain(): void {
+    const head = this.chainQueue[0];
+    const native = this.session?.native_id;
+    if (!head || !native || !this.worker) return;
+    const ok = this.worker.sendRawFrame({
+      v: 1,
+      type: "chain.push",
+      runtime_id: this.runtimeId,
+      native_id: native,
+      base: head.base,
+      entries: head.entries,
+    });
+    if (!ok) {
+      // Not connected: drop the queue; the next hello advertisement re-drives
+      // negotiation with a fresh ref. No timer loops, no replay buffers.
+      this.chainQueue = [];
+    }
+  }
+
+  onChainFrame(
+    f:
+      | ChainCheckFrame
+      | { type: "chain.ack"; native_id: string; server_tip?: string | null; tip?: string | null }
+      | { type: "chain.reject"; native_id: string; server_tip: string | null; reason?: string },
+  ): void {
+    const native = this.session?.native_id;
+    if (!native || f.native_id !== native) return; // stale or another session
+    if (f.type === "chain.check") {
+      this.serverTips.set(native, f.server_tip ?? null);
+      this.chainQueue = [];
+      this.chainRetries = 0;
+      if (!this.chainIndex) this.refreshChainIndex();
+      const idx = this.chainIndex;
+      if (!idx) return;
+      if (!f.force && (f.server_tip ?? null) === idx.tip) return; // already synced
+      this.negotiate(native, f.server_tip ?? null, idx);
+      return;
+    }
+    if (f.type === "chain.ack") {
+      this.serverTips.set(native, f.tip ?? null);
+      this.chainQueue.shift();
+      this.chainRetries = 0;
+      this.haveRounds = 0;
+      if (this.chainQueue.length > 0) this.flushChain();
+      return;
+    }
+    // reject
+    this.chainQueue = [];
+    this.serverTips.set(native, f.server_tip ?? null);
+    this.chainRetries++;
+    if (this.chainRetries > 4) {
+      this.setLastError(`chain sync paused after repeated rejects (${f.reason ?? "?"})`);
+      return;
+    }
+    if (!this.chainIndex) this.refreshChainIndex();
+    const idx = this.chainIndex;
+    if (idx) this.negotiate(native, f.server_tip ?? null, idx);
+  }
+
+  /** Plain chain summary for /hub-doctor. */
+  chainSummary(): Record<string, unknown> {
+    const native = this.session?.native_id ?? null;
+    return {
+      native_id: native,
+      local_tip: this.chainIndex?.tip ?? null,
+      local_count: this.chainIndex?.count ?? 0,
+      server_tip: native ? (this.serverTips.get(native) ?? "unknown") : null,
+      queued_chunks: this.chainQueue.length,
+      retries: this.chainRetries,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -413,7 +568,12 @@ export class Lifecycle {
     try {
       const ok = this.outbox.tryEnqueue(kind, payload);
       this.updatePending();
-      if (this.outbox.resyncRequired && this.worker) this.worker.requestSnapshot("resync");
+      if (this.outbox.resyncRequired) {
+        // Lost canonical live events are harmless for the transcript (the
+        // chain row is the durable copy): recover by re-reconciling the ref.
+        this.outbox.markResyncHandled();
+        this.reconcileChain("outbox");
+      }
       if (this.worker) {
         // Streaming deltas/tool updates are flushed on a small batch window so
         // the outbox coalescer can merge them: one frame + one server row per
@@ -436,11 +596,14 @@ export class Lifecycle {
 
   /**
    * Publish agent.state presence, carrying the current error text when set.
-   * This is how connection faults reach the server/web view: a client whose
-   * socket keeps dying used to be invisible outside its own TUI.
+   * Stamped: the server keeps last-write-wins by stamp, so a stale presence
+   * delivered after a newer one (reconnect replay) cannot flip the web badge.
    */
   private publishPresence(): void {
     const payload: Record<string, unknown> = { busy: this.busy };
+    const stamp = Math.max(this.nowFn(), this.presenceStamp + 1);
+    this.presenceStamp = stamp;
+    payload.stamp = stamp;
     if (this.lastError) payload.err = this.lastError;
     this.enqueue("agent.state", payload);
   }
@@ -554,6 +717,7 @@ export class Lifecycle {
       last_unacked_sent: this.lastUnackedSent,
       outbox: { ...this.outbox.counters(), records: this.outbox.size, bytes: this.outbox.byteSize },
       send_buffer: this.sendBuffer.length,
+      chain: this.chainSummary(),
       status: this.status.snapshot(),
       counters: { ...this.counters },
       last_error: this.lastError,

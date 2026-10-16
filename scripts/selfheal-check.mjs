@@ -47,6 +47,9 @@ cfgMod.writeCredentials({ token });
 
 const branch = (texts) => texts.map((t, i) => ({
   type: 'message',
+  id: 'entry' + i,
+  parentId: i ? 'entry' + (i - 1) : null,
+  timestamp: new Date(1700000000000 + i).toISOString(),
   message: { role: i % 2 ? 'assistant' : 'user', timestamp: 1700000000000 + i, content: [{ type: 'text', text: t }] },
 }));
 
@@ -97,14 +100,14 @@ const sess = await wait(async () => {
 console.log('session registered');
 
 await wait(async () => (await transcript(sess.id)).join('|') === 'one|two|three', 'cold snapshot full transcript');
-console.log('PASS 1: existing session synced via snapshot at hello');
+console.log('PASS 1: existing session synced via chain push at hello (ref negotiation)');
 
 // pi restarts: new runtime, extended branch. The old runtime's un-acked tail
 // can never be replayed; only the foreign-runtime snapshot rule heals it.
 lc.onSessionShutdown();
 lc = makeLifecycle(nativeId, ['one', 'two', 'three', 'after-restart']);
 await wait(async () => (await transcript(sess.id)).join('|') === 'one|two|three|after-restart', 'foreign-runtime full resync');
-console.log('PASS 2: restart healed transcript via full resync');
+console.log('PASS 2: restart healed transcript via fast-forward chain push');
 
 lc.onSessionShutdown();
 console.log('SELFHEAL PASS');

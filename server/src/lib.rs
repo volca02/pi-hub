@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod audit;
 pub mod auth;
+pub mod chain;
 pub mod config;
 pub mod cursor;
 pub mod db;

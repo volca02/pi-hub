@@ -20,7 +20,12 @@ import {
   EXTENSION_VERSION,
   frameByteLength,
   PROTOCOL_VERSION,
+  type ChainCheckFrame,
+  type ChainInboundFrame,
+  type ChainRefFrame,
+  type ActiveSessionInfo,
   type CommandExecuteFrame,
+  type HelloFrame,
   type HelloOkFrame,
   type InboundFrame,
   type SessionMetaFrame,
@@ -60,9 +65,14 @@ export interface ConnectionDeps {
   pumpOutbox: () => number;
   /** Build a history snapshot frame (may be async; must never throw).
    * `maxBytes` is the hard wire budget: the builder MUST return a payload
-   * that serializes within it (the worker has no way to shrink it). */
-  buildSnapshot: (reason: "gap" | "cold" | "resync", maxBytes: number) => Promise<unknown | null>;
-  enqueueSnapshot: (payload: unknown) => void;
+   * that serializes within it (the worker has no way to shrink it).
+   * LEGACY: present only for snapshot-protocol runtimes. Chain runtimes
+   * leave it unset, which disables every snapshot code path in the worker. */
+  buildSnapshot?: (reason: "gap" | "cold" | "resync", maxBytes: number) => Promise<unknown | null>;
+  enqueueSnapshot?: (payload: unknown) => void;
+  /** Chain sync v2: ref advertisement for hello, and chain frame delivery. */
+  helloRefs?: () => ChainRefFrame[] | null;
+  onChain?: (frame: ChainInboundFrame) => void;
   onCommand: (frame: CommandExecuteFrame) => void;
   onState: (s: "connecting" | "auth" | "synced" | "syncing" | "offline" | "error" | "degraded") => void;
   /** Called on close codes that mean the token is dead (4401/4403). */
@@ -147,9 +157,9 @@ export class ConnectionWorker {
     this.deps.log(`connection closed (${reason})`);
   }
 
-  /** Ask the worker to request a snapshot ASAP (used by snapshot.request/resync). */
+  /** Ask the worker to request a snapshot ASAP (legacy runtimes only). */
   requestSnapshot(reason: "gap" | "cold" | "resync"): void {
-    if (this.closed) return;
+    if (this.closed || !this.legacySnapshotEnabled()) return;
     this.needsSnapshot = true;
     void this.maybeSendSnapshot(reason);
   }
@@ -180,6 +190,15 @@ export class ConnectionWorker {
   // -------------------------------------------------------------------------
   // internals
   // -------------------------------------------------------------------------
+
+  /** Wire budget advertised by the server; used to size chain.push chunks. */
+  get frameBudget(): number {
+    return this.maxFrameBytes;
+  }
+
+  private legacySnapshotEnabled(): boolean {
+    return typeof this.deps.buildSnapshot === "function";
+  }
 
   private alive(): boolean {
     return !this.closed && this.deps.currentGen() === this.deps.gen;
@@ -283,9 +302,9 @@ export class ConnectionWorker {
   private onOpen(): void {
     if (!this.alive()) return;
     this.deps.onState("auth");
-    const hello = {
+    const hello: HelloFrame & { active_session: ActiveSessionInfo | null } = {
       v: PROTOCOL_VERSION as 1,
-      type: "hello" as const,
+      type: "hello",
       runtime_id: this.deps.runtimeId,
       machine_name: this.deps.machineName,
       extension_version: EXTENSION_VERSION,
@@ -294,6 +313,8 @@ export class ConnectionWorker {
       last_seq: Math.max(this.deps.lastSeqSent(), this.lastSeq),
       active_session: this.deps.getActiveSession(),
     };
+    const refs = this.deps.helloRefs?.() ?? null;
+    if (refs && refs.length > 0) hello.chain = refs;
     this.rawSend(hello);
   }
 
@@ -316,9 +337,21 @@ export class ConnectionWorker {
       case "command.execute":
         this.deps.onCommand(frame);
         break;
+      case "chain.check":
+      case "chain.ack":
+      case "chain.reject":
+        this.deps.onChain?.(frame as ChainInboundFrame);
+        break;
       case "snapshot.request":
-        this.needsSnapshot = true;
-        void this.maybeSendSnapshot(frame.reason === "cold" ? "cold" : "gap");
+        if (this.legacySnapshotEnabled()) {
+          this.needsSnapshot = true;
+          void this.maybeSendSnapshot(frame.reason === "cold" ? "cold" : "gap");
+        } else {
+          // Chain runtime asked to resync the legacy way: same outcome,
+          // negotiated way - full re-push from root.
+          const native = this.deps.getActiveSession()?.native_id;
+          if (native) this.deps.onChain?.({ v: 1, type: "chain.check", native_id: native, server_tip: null, force: true });
+        }
         break;
     }
   }
@@ -346,7 +379,7 @@ export class ConnectionWorker {
     if (typeof frame.max_frame_bytes === "number" && frame.max_frame_bytes > 0) {
       this.maxFrameBytes = frame.max_frame_bytes;
     }
-    this.needsSnapshot = frame.needs_snapshot === true || this.needsSnapshot;
+    this.needsSnapshot = this.legacySnapshotEnabled() && (frame.needs_snapshot === true || this.needsSnapshot);
 
     // Replay buffered un-acked records with seq > server durable cursor.
     const durable = typeof frame.last_seq === "number" ? frame.last_seq : 0;
@@ -518,17 +551,18 @@ export class ConnectionWorker {
   }
 
   private async maybeSendSnapshot(reason: "gap" | "cold" | "resync"): Promise<void> {
+    if (!this.legacySnapshotEnabled()) return;
     if (!this.alive() || !this.helloOk || this.snapshotInFlight) return;
     const resync = this.deps.outboxStats().resyncRequired;
     if (!this.needsSnapshot && !resync) return;
     this.snapshotInFlight = true;
     try {
-      const payload = await this.deps.buildSnapshot(reason, this.snapshotBudgetBytes());
+      const payload = await this.deps.buildSnapshot!(reason, this.snapshotBudgetBytes());
       if (!this.alive()) return;
       this.snapshotInFlight = false;
       if (payload == null) return;
       this.needsSnapshot = false;
-      this.deps.enqueueSnapshot(payload);
+      this.deps.enqueueSnapshot?.(payload);
       this.pump();
     } catch (e) {
       this.snapshotInFlight = false;

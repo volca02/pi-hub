@@ -216,9 +216,15 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
     .await
     .unwrap_or(0);
     let last_seq = stored;
-    let needs_snapshot_val = crate::cursor::needs_snapshot(event_count, gap_from)
-        || active_session_stale
-        || hello.last_seq.map(|l| l > last_seq).unwrap_or(false);
+    // Chain-mode runtimes (hello carries a ref advertisement) never use the
+    // snapshot machinery: repair happens by fast-forward entry push, driven
+    // by the ref comparison below. Legacy runtimes keep the old path.
+    let chain_refs: Vec<crate::model::ChainRef> = hello.chain.clone().unwrap_or_default();
+    let chain_mode = !chain_refs.is_empty();
+    let needs_snapshot_val = !chain_mode
+        && (crate::cursor::needs_snapshot(event_count, gap_from)
+            || active_session_stale
+            || hello.last_seq.map(|l| l > last_seq).unwrap_or(false));
     let hello_ok = HelloOk {
         v: 1,
         kind: "hello.ok",
@@ -238,6 +244,33 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
     if needs_snapshot {
         let reason = if event_count == 0 || active_session_stale { "cold" } else { "gap" };
         let _ = send_frame(&otx, &snapshot_request(reason));
+    }
+    // Ref negotiation (chain mode): any advertised tip that differs from the
+    // stored ref triggers a chain.check; everything else is a no-op, which is
+    // what a healthy reconnect looks like.
+    for r in &chain_refs {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT id, tip_entry_id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+        )
+        .bind(&installation_id)
+        .bind(&r.native_id)
+        .fetch_optional(&st.pool)
+        .await
+        .unwrap_or(None);
+        if let Some((sid, stip)) = row {
+            crate::events::remember_session(&st, &installation_id, &r.native_id, &sid);
+            if r.tip != stip {
+                let _ = send_frame(
+                    &otx,
+                    &json!({
+                        "v": 1,
+                        "type": "chain.check",
+                        "native_id": r.native_id,
+                        "server_tip": stip,
+                    }),
+                );
+            }
+        }
     }
     crate::http::broadcast_installation(&st, &installation_id).await;
     // Dispatch trigger: runtime connect.
@@ -263,7 +296,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
             frame = rx.next() => match frame {
                 Some(Ok(Message::Text(t))) => {
                     silent_ticks = 0;
-                    if handle_text(&st, &otx, &auth, &key, &runtime_id, &installation_id, epoch, t.as_str(), st.cfg.max_event_bytes).await {
+                    if handle_text(&st, &otx, &auth, &key, &runtime_id, &installation_id, epoch, t.as_str(), st.cfg.max_event_bytes, chain_mode).await {
                         break;
                     }
                 }
@@ -275,7 +308,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
                         break;
                     }
                     let s = String::from_utf8_lossy(&b).to_string();
-                    if handle_text(&st, &otx, &auth, &key, &runtime_id, &installation_id, epoch, &s, st.cfg.max_event_bytes).await {
+                    if handle_text(&st, &otx, &auth, &key, &runtime_id, &installation_id, epoch, &s, st.cfg.max_event_bytes, chain_mode).await {
                         break;
                     }
                 }
@@ -354,6 +387,29 @@ fn clean_caps(caps: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// (installation, native_id) -> session row id, refreshed through the cache.
+pub async fn session_for_native(
+    st: &AppState,
+    installation_id: &str,
+    native_id: &str,
+) -> Option<String> {
+    if let Some(sid) = crate::events::cached_session(st, installation_id, native_id) {
+        return Some(sid);
+    }
+    let sid: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+    )
+    .bind(installation_id)
+    .bind(native_id)
+    .fetch_optional(&st.pool)
+    .await
+    .unwrap_or(None);
+    if let Some(s) = &sid {
+        crate::events::remember_session(st, installation_id, native_id, s);
+    }
+    sid
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_text(
     st: &AppState,
@@ -365,6 +421,7 @@ async fn handle_text(
     epoch: i64,
     text: &str,
     max_bytes: usize,
+    chain_mode: bool,
 ) -> bool {
     if text.len() > max_bytes {
         tracing::warn!(runtime_id, len = text.len(), "oversized ws frame");
@@ -378,15 +435,12 @@ async fn handle_text(
     match frame.kind.as_str() {
         "event" => match serde_json::from_str::<EventIn>(text) {
             Ok(ev) if ev.runtime_id == runtime_id => {
-                match crate::events::ingest_event(
-                    st,
-                    installation_id,
-                    auth.user_id,
-                    runtime_id,
-                    &ev,
-                )
-                .await
-                {
+                let ingest = if chain_mode {
+                    crate::events::ingest_event_chain(st, installation_id, auth.user_id, runtime_id, &ev).await
+                } else {
+                    crate::events::ingest_event(st, installation_id, auth.user_id, runtime_id, &ev).await
+                };
+                match ingest {
                     Ok(seq) => {
                         let ack = EventAck {
                             v: 1,
@@ -448,6 +502,92 @@ async fn handle_text(
             }
             _ => {}
         },
+        "chain.have" if chain_mode => {
+            match serde_json::from_str::<crate::chain::ChainHaveIn>(text) {
+                Ok(h) if h.runtime_id == runtime_id => {
+                    let sid = session_for_native(st, installation_id, &h.native_id).await;
+                    let base = match sid {
+                        Some(sid) => crate::chain::deepest_known(&st.pool, &sid, &h.ids)
+                            .await
+                            .unwrap_or(None),
+                        None => None,
+                    };
+                    // Answer with the resolved base (or null): the client
+                    // fast-forwards from it, or re-initializes from root.
+                    let _ = send_frame(
+                        tx,
+                        &json!({
+                            "v": 1,
+                            "type": "chain.check",
+                            "native_id": h.native_id,
+                            "server_tip": base,
+                        }),
+                    );
+                }
+                _ => {}
+            }
+        }
+        "chain.push" if chain_mode => {
+            match serde_json::from_str::<crate::chain::ChainPushIn>(text) {
+                Ok(p) if p.runtime_id == runtime_id => {
+                    let sid = session_for_native(st, installation_id, &p.native_id).await;
+                    match sid {
+                        None => {
+                            let _ = send_frame(
+                                tx,
+                                &json!({
+                                    "v": 1, "type": "chain.reject", "native_id": p.native_id,
+                                    "server_tip": null, "reason": "unknown_session"
+                                }),
+                            );
+                        }
+                        Some(sid) => match crate::chain::apply_push(st, installation_id, &sid, &p).await {
+                            Ok(crate::chain::ApplyOutcome::Applied { tip, count, .. }) => {
+                                let _ = send_frame(
+                                    tx,
+                                    &json!({
+                                        "v": 1, "type": "chain.ack", "runtime_id": runtime_id,
+                                        "native_id": p.native_id,
+                                        "tip": if tip.is_empty() { Value::Null } else { json!(tip) },
+                                        "applied": count,
+                                    }),
+                                );
+                            }
+                            Ok(crate::chain::ApplyOutcome::NotFastForward { server_tip }) => {
+                                tracing::debug!(runtime_id, native_id = %p.native_id, "chain push not fast-forward; renegotiation requested");
+                                let _ = send_frame(
+                                    tx,
+                                    &json!({
+                                        "v": 1, "type": "chain.reject", "native_id": p.native_id,
+                                        "server_tip": server_tip, "reason": "not_fast_forward"
+                                    }),
+                                );
+                            }
+                            Ok(crate::chain::ApplyOutcome::BadEntry(kind)) => {
+                                let _ = send_frame(
+                                    tx,
+                                    &json!({
+                                        "v": 1, "type": "chain.reject", "native_id": p.native_id,
+                                        "server_tip": null, "reason": format!("bad_entry:{kind}")
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, runtime_id, "chain push store error");
+                                let _ = send_frame(
+                                    tx,
+                                    &json!({
+                                        "v": 1, "type": "chain.reject", "native_id": p.native_id,
+                                        "server_tip": null, "reason": "store_error"
+                                    }),
+                                );
+                            }
+                        },
+                    }
+                }
+                _ => {}
+            }
+        }
         "hello" => {
             // Re-hello on the same socket bumps the epoch and replaces this connection.
             if let Ok(h) = serde_json::from_str::<HelloIn>(text) {

@@ -55,6 +55,8 @@ export interface ToolEndPayload {
 }
 export interface AgentStatePayload {
   busy: boolean;
+  /** Monotonic ms stamp: last write wins regardless of delivery order. */
+  stamp?: number;
 }
 export interface SessionMetaPayload {
   name?: string;
@@ -172,7 +174,46 @@ export interface HelloFrame {
   capabilities: string[];
   last_seq: number;
   active_session: ActiveSessionInfo | null;
+  /** Chain sync ref advertisement (docs/sync-diff-design.md). Non-empty =
+   * this runtime reconciles by fast-forward entry push, not snapshots. */
+  chain?: ChainRefFrame[];
 }
+
+export interface ChainRefFrame {
+  native_id: string;
+  tip: string | null;
+  count: number;
+}
+
+/** server->agent: the stored ref differs (or reset/force); renegotiate. */
+export interface ChainCheckFrame {
+  v: 1;
+  type: "chain.check";
+  native_id: string;
+  server_tip: string | null;
+  force?: boolean;
+}
+
+/** server->agent: chunk applied fast-forward; tip is the new ref. */
+export interface ChainAckFrame {
+  v: 1;
+  type: "chain.ack";
+  native_id: string;
+  tip: string | null;
+  applied?: number;
+}
+
+/** server->agent: rejected push; renegotiate from server_tip. */
+export interface ChainRejectFrame {
+  v: 1;
+  type: "chain.reject";
+  native_id: string;
+  server_tip: string | null;
+  reason: string;
+}
+
+/** Any chain negotiation frame delivered to the lifecycle. */
+export type ChainInboundFrame = ChainCheckFrame | ChainAckFrame | ChainRejectFrame;
 
 export interface EventFrame {
   v: 1;
@@ -254,7 +295,10 @@ export type InboundFrame =
   | EventAckFrame
   | HeartbeatOkFrame
   | CommandExecuteFrame
-  | SnapshotRequestFrame;
+  | SnapshotRequestFrame
+  | ChainCheckFrame
+  | ChainAckFrame
+  | ChainRejectFrame;
 
 // ---------------------------------------------------------------------------
 // encode / decode
@@ -306,6 +350,18 @@ export function decodeFrame(raw: string | unknown): InboundFrame | undefined {
         return obj as unknown as CommandExecuteFrame;
       case "snapshot.request":
         return obj as unknown as SnapshotRequestFrame;
+      case "chain.check":
+        if (typeof obj.native_id !== "string") return undefined;
+        if (obj.server_tip !== null && typeof obj.server_tip !== "string") return undefined;
+        return obj as unknown as ChainCheckFrame;
+      case "chain.ack":
+        if (typeof obj.native_id !== "string") return undefined;
+        if (obj.tip !== null && typeof obj.tip !== "string") return undefined;
+        return obj as unknown as ChainAckFrame;
+      case "chain.reject":
+        if (typeof obj.native_id !== "string") return undefined;
+        if (obj.server_tip !== null && typeof obj.server_tip !== "string") return undefined;
+        return obj as unknown as ChainRejectFrame;
       default:
         return undefined;
     }

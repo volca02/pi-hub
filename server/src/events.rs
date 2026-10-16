@@ -386,6 +386,12 @@ pub async fn ingest_event(
         if kind == "message.end" {
             if let Some(cmd_id) = payload.get("command_id").and_then(|v| v.as_str()) {
                 crate::dispatch::complete_by_tag(st, cmd_id).await;
+            } else if payload.get("role").and_then(|v| v.as_str()) == Some("user") {
+                // No tag (old extensions, chain-shaped rows): consumed text =
+                // proof the prompt was taken.
+                if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                    crate::dispatch::complete_prompt_by_text(st, &session_id, t).await;
+                }
             }
         }
         // Session-summary re-derivation is expensive (~6 queries). Transient
@@ -404,7 +410,7 @@ fn snapshot_request(reason: &str) -> Value {
 
 /// Erased sessions become visible again on new agent activity. No-op when the
 /// session is not archived, so the hot path stays a cheap indexed no-match.
-async fn unerase_session(pool: &SqlitePool, session_id: &str) -> Result<(), sqlx::Error> {
+pub async fn unerase_session(pool: &SqlitePool, session_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE sessions SET archived = 0 WHERE id = ?1 AND archived = 1")
         .bind(session_id)
         .execute(pool)
@@ -429,21 +435,37 @@ async fn fanout_event(
     class: EventClass,
     payload: &Value,
 ) {
+    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM session_events WHERE runtime_id = ?1 AND sequence = ?2")
+        .bind(runtime_id)
+        .bind(seq)
+        .fetch_optional(&st.pool)
+        .await
+        .unwrap_or(None)
+        .unwrap_or(0);
+    fanout_row(st, session_id, id, seq, kind, class, payload).await;
+}
+
+/// Fan out one already-persisted row. `id` is the session_events row id: the
+/// browser cursors paginate on it, so synthesized rows (chain) must pass
+/// their real id, not 0.
+pub async fn fanout_row(
+    st: &AppState,
+    session_id: &str,
+    id: i64,
+    sequence: i64,
+    kind: &str,
+    class: EventClass,
+    payload: &Value,
+) {
     let owner: Option<i64> = sqlx::query_scalar("SELECT owner_user_id FROM sessions WHERE id = ?1")
         .bind(session_id)
         .fetch_optional(&st.pool)
         .await
         .unwrap_or(None);
     let ev = EventOut {
-        id: sqlx::query_scalar::<_, i64>("SELECT id FROM session_events WHERE runtime_id = ?1 AND sequence = ?2")
-            .bind(runtime_id)
-            .bind(seq)
-            .fetch_optional(&st.pool)
-            .await
-            .unwrap_or(None)
-            .unwrap_or(0),
+        id,
         session_id: session_id.to_string(),
-        sequence: seq,
+        sequence,
         kind: kind.to_string(),
         class: class.as_str().to_string(),
         payload: payload.clone(),
@@ -511,7 +533,7 @@ pub const fn live_cursor_cap(band: i64) -> i64 {
 /// Synthesized snapshot rows live in a reserved band so the authoritative
 /// transcript can replace the projection without acknowledging sequences the
 /// agent has not confirmed; the ack cursor itself stays at the contiguous one.
-const SNAPSHOT_SEQ_BAND: i64 = 1_000_000;
+pub const SNAPSHOT_SEQ_BAND: i64 = 1_000_000;
 
 /// `history.snapshot` is the authoritative transcript: replace all canonical
 /// `message.*` / `tool.*` events with synthesized ones, then reset the cursor
@@ -703,6 +725,144 @@ pub async fn ensure_runtime(
     Ok(())
 }
 
+
+
+/// Chain-mode ingest (docs/sync-diff-design.md). Live streaming rows are
+/// scratch UX: inserted for the browser and for command tags, then superseded
+/// by chain application. There is deliberately NO cursor, NO gap table and NO
+/// snapshot machinery here - every event frame is acked immediately because
+/// durability lives in the entry chain, not in the transport.
+pub async fn ingest_event_chain(
+    st: &AppState,
+    installation_id: &str,
+    owner_user_id: i64,
+    runtime_id: &str,
+    frame: &EventIn,
+) -> Result<i64, sqlx::Error> {
+    let pool = &st.pool;
+    let kind = frame
+        .event
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let class = match known_event_kind(&kind) {
+        Some(c) => c,
+        None => {
+            tracing::debug!(kind, runtime_id, "unknown event kind dropped");
+            return Ok(frame.seq);
+        }
+    };
+
+    // Session resolution: explicit frame metadata first (the hello upsert is
+    // authoritative for the active session, so native_id -> sid is cached).
+    let session_id: Option<String> = if let Some(m) = frame.session.as_ref().filter(|m| m.native_id.is_some()) {
+        let native = m.native_id.clone().unwrap_or_default();
+        match cached_session(st, installation_id, &native) {
+            Some(sid) => Some(sid),
+            None => {
+                let sid = upsert_session(pool, installation_id, owner_user_id, runtime_id, m, true).await?;
+                remember_session(st, installation_id, &native, &sid);
+                Some(sid)
+            }
+        }
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE installation_id = ?1 AND active_runtime_id = ?2 LIMIT 1",
+        )
+        .bind(installation_id)
+        .bind(runtime_id)
+        .fetch_optional(pool)
+        .await?
+    };
+    let session_id = match session_id {
+        Some(s) => s,
+        None => {
+            tracing::warn!(runtime_id, seq = frame.seq, "chain-mode event without resolvable session");
+            return Ok(frame.seq);
+        }
+    };
+
+    let payload: Value = match frame.event.get("payload") {
+        Some(p) if p.is_object() => {
+            let mut m = p.as_object().cloned().unwrap_or_default();
+            for (k, v) in frame.event.as_object().into_iter().flatten() {
+                if !WIRE_ONLY_FIELDS.contains(&k.as_str()) && !m.contains_key(k) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(m)
+        }
+        _ => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in frame.event.as_object().into_iter().flatten() {
+                if !WIRE_ONLY_FIELDS.contains(&k.as_str()) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(m)
+        }
+    };
+
+    // Presence is stamped and authoritative: latest stamp wins regardless of
+    // delivery order (the old row-order guess is what made the web badge lie).
+    if kind == "agent.state" {
+        let busy = payload.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(stamp) = payload.get("stamp").and_then(|v| v.as_i64()) {
+            sqlx::query(
+                "UPDATE sessions SET busy = ?1, busy_stamp = ?2
+                  WHERE id = ?3 AND (busy_stamp IS NULL OR busy_stamp < ?2)",
+            )
+            .bind(busy as i64)
+            .bind(stamp)
+            .bind(&session_id)
+            .execute(pool)
+            .await
+            .ok();
+        }
+    }
+
+    let message_id = payload.get("message_id").and_then(|v| v.as_str()).map(String::from);
+    let tool_call_id = payload.get("tool_call_id").and_then(|v| v.as_str()).map(String::from);
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO session_events
+           (session_id, runtime_id, sequence, kind, class, payload, message_id, tool_call_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind(&session_id)
+    .bind(runtime_id)
+    .bind(frame.seq)
+    .bind(&kind)
+    .bind(class.as_str())
+    .bind(payload.to_string())
+    .bind(&message_id)
+    .bind(&tool_call_id)
+    .execute(pool)
+    .await?
+        .rows_affected()
+        > 0;
+
+    if inserted {
+        fanout_event(st, &session_id, runtime_id, frame.seq, &kind, class, &payload).await;
+        apply_session_meta(st, &session_id, &kind, &payload).await;
+        if matches!(class, EventClass::Canonical) {
+            unerase_session(pool, &session_id).await?;
+        }
+        if kind == "message.end" {
+            if let Some(cmd_id) = payload.get("command_id").and_then(|v| v.as_str()) {
+                crate::dispatch::complete_by_tag(st, cmd_id).await;
+            } else if payload.get("role").and_then(|v| v.as_str()) == Some("user") {
+                if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                    crate::dispatch::complete_prompt_by_text(st, &session_id, t).await;
+                }
+            }
+        }
+        if matches!(class, EventClass::Canonical) || kind == "session.meta" {
+            broadcast_session(st, &session_id).await;
+        }
+    }
+    Ok(frame.seq)
+}
 
 #[cfg(test)]
 mod snapshot_tests {

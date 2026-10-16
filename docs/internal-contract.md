@@ -29,7 +29,7 @@ DB schema: `server/migrations/001_init.sql`. IDs: `inst_`/`ss_`/`cmd_` = prefix 
 | POST /installations/{id}/revoke | session | revoke all tokens → installations list |
 | GET /sessions | session | `?include_archived=1` → `{sessions:[session_summary]}` own only |
 | GET /sessions/{id} | session | ACL → `{session:session_summary}` |
-| GET /sessions/{id}/events | session | `?limit=200&before=<event_rowid>` → `{events:[event]}` ascending, cap limit 500 |
+| GET /sessions/{id}/events | session | `?limit=200&before=<event_rowid>` → `{events:[event],has_more:bool}` ascending, cap limit 500. Window = last `limit` NON-intermediate (content) rows plus ≤600 intermediate rows trailing the newest content row (in-progress stream); paging walks content only |
 | POST /sessions/{id}/archive | session | `{archived:bool}` → summary |
 | GET /sessions/{id}/commands | session | → `{commands:[command]}` (all statuses, newest first) |
 | POST /sessions/{id}/commands | session | `{kind,payload?,idempotency_key?}` → 201 command (queued; waits for matching active session even if offline). Errors: 404/403, 400 `unknown_kind`, 400 `bad_payload`, 409 `capability_unsupported` (kind not advertised by installation's connected runtime) |
@@ -122,6 +122,72 @@ Rules:
 - Stale runtime: new hello for same (installation_id, runtime_id) bumps epoch, old socket gets 4409.
 - Server dispatches `command.execute` only to the connection whose runtime matches the command's session `active_runtime_id`, session not archived, and (for `prompt`) extension advertised that capability. `interrupt` skips FIFO: sent immediately, ahead of pending prompts.
 - On disconnect: in-flight command (dispatched/acknowledged/executing) → if no `command.status` was ever received → back to `pending`; if any status received → `unknown`.
+
+## Chain sync (session ref reconciliation; docs/sync-diff-design.md)
+
+Runs alongside the transport above. Durable transcript = pi session entries
+(`id`+`parentId` chain) pushed fast-forward onto a per-session ref
+(`sessions.tip_entry_id`, `sessions.entry_count`). Live `event` frames are
+scratch UX; runtimes that advertise `chain` never use snapshot/gap machinery.
+
+### Ref advertisement (extends `hello`)
+
+```jsonc
+{ "v":1, "type":"hello", …,
+  "chain": [ { "native_id":"…", "tip":"e1a2c3d4"|null, "count":41 } ] }  // non-empty = chain mode
+```
+
+### Hub → Agent
+
+```jsonc
+{ "v":1, "type":"chain.check", "native_id":"…", "server_tip":"a1b2…"|null, "force"?:true }
+// Sent when an advertised tip differs from the stored ref (including a
+// resync reset: server_tip=null + force). Also the answer to chain.have:
+// server_tip is then the deepest shared entry (or null = client pushes all).
+
+{ "v":1, "type":"chain.ack", "native_id":"…", "tip":"c3d4…", "applied":12 }   // chunk applied, ref advanced
+{ "v":1, "type":"chain.reject", "native_id":"…", "server_tip":"b2c3…", "reason":"not_fast_forward" }
+```
+
+### Agent → Hub
+
+```jsonc
+{ "v":1, "type":"chain.have", "runtime_id":"rt_..", "native_id":"…", "ids":["tip","parent",…] }  // ≤64, tip-first
+{ "v":1, "type":"chain.push", "runtime_id":"rt_..", "native_id":"…",
+  "base":"a1b2…"|null,
+  "entries":[ { "entry_id":"c3d4…", "parent_id":"a1b2…", "kind":"message.end"|"tool.end"|"session.compact", "payload":{…} } ] }
+```
+
+Entry payloads reuse the live event payload vocabulary (so the browser
+reducer needs no new kinds), plus server-added `entry_id`/`chain:true`.
+Chain content = user/assistant/toolResult messages + compaction markers;
+mapped parents skip non-content entries.
+
+Rules:
+- Fast-forward only: applies iff `base == stored tip` (or both null, or the
+  chunk's last entry already IS the tip = lost-ack resend → idempotent ack).
+  Everything else is `chain.reject{server_tip}` — never a held cursor, never
+  a server-initiated retry.
+- Negotiation is git have-walk: client answers unknown `server_tip` with
+  `chain.have` (bounded rounds); server replies deepest shared id; unknown
+  after rounds → full push from `base:null` (supersedes the previous
+  generation, never deletes).
+- A push applies as one transaction; per-entry insert is idempotent via
+  UNIQUE(session_id, entry_id WHERE NOT NULL). Ref advances to the last
+  entry; `entry_count` recounts.
+- Applying chain entries SUPERSEDES (`superseded=1`, never DELETE) the live
+  content rows and streamed `message.start` scratch rows they finalize;
+  `tool.start` rows survive (args). Fanout payloads of chain rows carry
+  `replaces:[ids]` so browsers drop the streamed items; GET /events filters
+  `superseded=0`.
+- `agent.state` presence is stamped: `{busy, stamp:<monotonic ms>}`; server
+  stores last-write-wins by stamp in `sessions.busy/busy_stamp`.
+- Chain-mode runtimes: server never sends `snapshot.request`/`needs_snapshot`,
+  never holds `event.ack` (every event frame acked immediately), and
+  `POST /sessions/{id}/resync` performs ref reset + `chain.check` instead.
+- Legacy runtimes (no `chain` in hello) keep the exact snapshot/cursor
+  behavior above; the two modes never mix per session: `sessions.chain_mode`
+  is set by the first accepted push.
 
 ## Browser WebSocket `/api/v1/browser/ws`
 
