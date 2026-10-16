@@ -140,7 +140,10 @@ export default function Conversation({
      consumed user message) removes the echo exactly when the real bubble
      appears. Until then, hide echoes whose text already shows as a user
      bubble (legacy flows complete at turn end, not consumption). */
-  const normText = (s: string) => s.replace(/\s+/g, " ").trim();
+  const normText = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 120);
+  /* prefix keys: snapshot and chain text is capped (8 KB), so a long prompt's
+     bubble may be truncated while the command payload holds the full text -
+     comparing full strings would strand the echo forever */
   const userBubbles = useMemo(
     () =>
       new Set(
