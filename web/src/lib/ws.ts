@@ -51,7 +51,9 @@ export class HubSocket {
       }
       if (!frame || typeof frame.type !== "string") return;
       if (frame.type === "pong") {
-        this.fire("pong");
+        // Keepalive answer only. Must NOT fire a status event: pongs arrive
+        // forever on a healthy socket, and any non-"open" status here pins
+        // the UI to "reconnecting" while everything works.
         return;
       }
       this.handlers.get(frame.type)?.forEach((h) => h(frame));
@@ -150,7 +152,7 @@ export class HubSocket {
   }
 }
 
-export type HubSocketState = "open" | "connecting" | "closed" | "pong";
+export type HubSocketState = "open" | "connecting" | "closed";
 
 let singleton: HubSocket | null = null;
 
