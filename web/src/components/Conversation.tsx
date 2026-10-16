@@ -464,9 +464,11 @@ function MessageItem({ item }: { item: TranscriptItem }) {
           }
         >
           {thinking.map((b, i) => (
-            <pre key={i} className="mono whitespace-pre-wrap text-[12px] text-zinc-500 dark:text-zinc-400">
-              {b.text}
-            </pre>
+            /* thinking prose is markdown (lists, emphasis, code): rendering it
+               raw left literal ** and - scattered through the block */
+            <div key={i} className="text-zinc-500 dark:text-zinc-400">
+              <Markdown text={b.text} />
+            </div>
           ))}
         </Collapsible>
       ) : null}
