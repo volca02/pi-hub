@@ -1,0 +1,18 @@
+services:
+  pi-hub:
+    image: localhost/pi-hub:0.1.0   # podman: build with `podman build -t localhost/pi-hub:0.1.0 .`
+    build: .
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:8080:8080'       # publish behind your reverse proxy for TLS
+    environment:
+      PI_HUB_PUBLIC_URL: https://hub.example.com
+      PI_HUB_BIND: 0.0.0.0:8080
+      PI_HUB_DATABASE_URL: sqlite:///data/pi-hub.db?mode=rwc
+      PI_HUB_COOKIE_SECURE: 'true'
+      PI_HUB_TRUST_PROXY: 'true'
+    volumes:
+      - pi-hub-data:/data
+
+volumes:
+  pi-hub-data:

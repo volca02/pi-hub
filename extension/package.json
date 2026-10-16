@@ -1,0 +1,15 @@
+{
+  "name": "pi-hub-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi Hub extension: non-blocking Pi session observer and remote command executor.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+
+    "typescript": "^5.7.2"
+  }
+}
