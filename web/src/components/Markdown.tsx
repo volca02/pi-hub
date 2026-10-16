@@ -1,12 +1,35 @@
 import type { JSX } from "react";
+import { useMemo } from "react";
 import type { Block, Inline, ListItem } from "../lib/markdown";
 import { parseMarkdown } from "../lib/markdown";
+import { highlight, looksLikeDiff } from "../lib/hl";
+import { DiffView } from "./DiffView";
 
 /**
- * AST -> React. No HTML strings anywhere: user/agent text can never inject
- * markup. Monospace by design (the `.md` rules in index.css) - hub
- * transcripts are engineering output; code alignment matters.
+ * AST -> React. The only markup generated anywhere is highlight.js output,
+ * which HTML-escapes the source code before adding token spans - user/agent
+ * text can never inject markup through this path. Monospace by design (the
+ * `.md` rules in index.css) - hub transcripts are engineering output; code
+ * alignment matters.
  */
+
+function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+  const html = useMemo(() => highlight(code, lang), [code, lang]);
+  if (lang === "diff" || looksLikeDiff(code)) {
+    return (
+      <DiffView
+        text={code}
+        className="my-1.5 max-h-[26rem] rounded border border-zinc-200 p-2 dark:border-zinc-800"
+      />
+    );
+  }
+  return (
+    <pre className="my-1.5 max-h-[26rem] overflow-auto rounded border border-zinc-200 bg-zinc-100 p-2 text-[12px] leading-snug dark:border-zinc-800 dark:bg-zinc-950/80">
+      {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}
+      {lang ? <span className="meta float-right">{lang}</span> : null}
+    </pre>
+  );
+}
 
 function inlineNodes(nodes: Inline[], key: string): JSX.Element[] {
   return nodes.map((n, i) => {
@@ -125,15 +148,7 @@ function renderBlocks(blocks: Block[], key: string): JSX.Element[] {
           </p>
         );
       case "code":
-        return (
-          <pre
-            key={k}
-            className="my-1.5 max-h-[26rem] overflow-auto rounded border border-zinc-200 bg-zinc-100 p-2 text-[12px] leading-snug dark:border-zinc-800 dark:bg-zinc-950/80"
-          >
-            <code>{b.v}</code>
-            {b.lang ? <span className="meta float-right">{b.lang}</span> : null}
-          </pre>
-        );
+        return <CodeBlock key={k} code={b.v} lang={b.lang ?? undefined} />;
       case "hr":
         return <hr key={k} className="my-2 border-zinc-200 dark:border-zinc-800" />;
       case "quote":
