@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Installation, SessionSummary } from "../types";
 import { Badge, Button, Dot, Input, cx } from "./ui";
+import { api, errMsg } from "../lib/api";
 import { relTime } from "../lib/util";
 
 function StateChip({ session }: { session: SessionSummary }) {
@@ -10,17 +11,92 @@ function StateChip({ session }: { session: SessionSummary }) {
   return <Badge>{session.state}</Badge>;
 }
 
+const ICON_BTN =
+  "mono h-5 w-5 rounded border border-zinc-300 bg-zinc-50/95 text-[11px] leading-none " +
+  "text-zinc-600 shadow-sm hover:bg-zinc-200 disabled:opacity-40 " +
+  "dark:border-zinc-700 dark:bg-zinc-900/95 dark:text-zinc-300 dark:hover:bg-zinc-800";
+
+/**
+ * Hover actions per session row.
+ * Reload asks the agent for a full snapshot (needs the session to be the one
+ * pi has open). Erase archives the row: it leaves the list and reappears on
+ * its own as soon as the agent reports new activity for that session - the
+ * transcript is never deleted.
+ */
+function RowActions({ session, onDone }: { session: SessionSummary; onDone: () => void }) {
+  const [busy, setBusy] = useState<"" | "resync" | "erase">("");
+  const [err, setErr] = useState("");
+
+  const run = async (what: "resync" | "erase", fn: () => Promise<unknown>) => {
+    setBusy(what);
+    setErr("");
+    try {
+      await fn();
+    } catch (e) {
+      setErr(errMsg(e));
+      window.setTimeout(() => setErr(""), 5000);
+    }
+    setBusy("");
+    onDone();
+  };
+
+  const resyncTitle = !session.active
+    ? "Session is not live on a connected agent"
+    : "Reload transcript: ask the agent for a full snapshot";
+
+  return (
+    <span className="absolute right-1 top-1 z-10 hidden items-center gap-1 group-hover:flex group-focus-within:flex">
+      {err ? (
+        <span
+          className="mono max-w-[9rem] truncate rounded bg-red-500/10 px-1 text-[10px] text-red-600 dark:text-red-400"
+          title={err}
+        >
+          {err}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        title={resyncTitle}
+        disabled={busy !== "" || !session.active}
+        onClick={(e) => {
+          e.stopPropagation();
+          void run("resync", () => api.post(`/sessions/${encodeURIComponent(session.id)}/resync`));
+        }}
+        className={cx(ICON_BTN, busy === "resync" && "animate-spin")}
+      >
+        ⟳
+      </button>
+      <button
+        type="button"
+        title="Erase from list (cancels queued commands; returns when the session gets active again)"
+        disabled={busy !== ""}
+        onClick={(e) => {
+          e.stopPropagation();
+          void run("erase", () =>
+            api.post(`/sessions/${encodeURIComponent(session.id)}/archive`, { archived: true }),
+          );
+        }}
+        className={cx(ICON_BTN, busy === "erase" && "opacity-40")}
+      >
+        ⌫
+      </button>
+    </span>
+  );
+}
+
 export default function Sidebar({
   sessions,
   installations,
   selectedId,
   onSelect,
+  onRefresh,
   className,
 }: {
   sessions: SessionSummary[];
   installations: Installation[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onRefresh: () => void;
   className?: string;
 }) {
   const [q, setQ] = useState("");
@@ -126,8 +202,9 @@ export default function Sidebar({
                   )}
 
                   {sessionsFor.map((s) => (
+                    <div key={s.id} className="group relative">
+                      <RowActions session={s} onDone={onRefresh} />
                     <button
-                      key={s.id}
                       onClick={() => onSelect(s.id)}
                       aria-current={selectedId === s.id}
                       className={cx(
@@ -154,6 +231,7 @@ export default function Sidebar({
                         <span className="meta truncate">{s.model || "—"}</span>
                       </span>
                     </button>
+                    </div>
                   ))}
                 </div>
               );
@@ -167,15 +245,17 @@ export default function Sidebar({
               <span className="mono text-[11px] font-semibold uppercase">Other sessions</span>
             </header>
             {orphanSessions.map((s) => (
-              <Button
-                key={s.id}
-                variant="ghost"
-                className="block w-full justify-start"
-                onClick={() => onSelect(s.id)}
-              >
-                <span className="truncate">{s.name || s.native_id}</span>
-                <StateChip session={s} />
-              </Button>
+              <div key={s.id} className="group relative">
+                <RowActions session={s} onDone={onRefresh} />
+                <Button
+                  variant="ghost"
+                  className="block w-full justify-start"
+                  onClick={() => onSelect(s.id)}
+                >
+                  <span className="truncate">{s.name || s.native_id}</span>
+                  <StateChip session={s} />
+                </Button>
+              </div>
             ))}
           </section>
         ) : null}

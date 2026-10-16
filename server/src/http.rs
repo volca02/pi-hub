@@ -45,6 +45,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}", get(h_session_get))
         .route("/sessions/{id}/events", get(h_session_events))
         .route("/sessions/{id}/archive", post(h_session_archive))
+        .route("/sessions/{id}/resync", post(h_session_resync))
         .route(
             "/sessions/{id}/commands",
             get(h_session_commands).post(h_command_create),
@@ -1194,6 +1195,40 @@ async fn h_session_archive(
     broadcast_session(&st, &id).await;
     let s = session_summary(&st, &id).await?;
     Ok(json_resp(StatusCode::OK, &json!({ "session": s })))
+}
+
+/// Ask the live agent to resend a full snapshot of this session. Works only
+/// while the session is the open one on a connected runtime: the extension
+/// can snapshot the session pi currently holds, nothing else.
+async fn h_session_resync(
+    State(st): State<AppState>,
+    user: UserOut,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    session_authorized(&st, &user, &id).await?;
+    let row = session_row(&st.pool, &id).await?;
+    let runtime_id = row
+        .active_runtime_id
+        .clone()
+        .ok_or_else(|| ApiError::conflict("session_not_live"))?;
+    let key = RtKey {
+        installation_id: row.installation_id.clone(),
+        runtime_id,
+    };
+    let handle = st
+        .agents
+        .get(&key)
+        .ok_or_else(|| ApiError::conflict("agent_offline"))?;
+    match st.agents.active_native(&key) {
+        Some(n) if n == row.native_id => {}
+        Some(_) => return Err(ApiError::conflict("another_session_open")),
+        None => return Err(ApiError::conflict("no_open_session")),
+    }
+    handle
+        .sender
+        .send(json!({ "v": 1, "type": "snapshot.request", "reason": "resync" }))
+        .map_err(|_| ApiError::conflict("agent_offline"))?;
+    Ok(json_resp(StatusCode::ACCEPTED, &json!({ "ok": true })))
 }
 
 // ---- commands ----

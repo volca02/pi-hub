@@ -89,6 +89,7 @@ export default function Workspace({ route }: { route: string[] }) {
         installations={hub.installations}
         selectedId={selectedId}
         onSelect={(id) => navigate(`/sessions/${id}`)}
+        onRefresh={() => hub.refresh()}
         className={cx(
           "min-h-0 border-r border-zinc-200 dark:border-zinc-800",
           "fixed inset-y-0 left-0 z-40 w-[19rem] max-w-[85vw] transition-transform lg:static lg:z-auto lg:w-auto lg:translate-x-0",

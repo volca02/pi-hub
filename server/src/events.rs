@@ -77,6 +77,9 @@ pub async fn upsert_session(
             context_used      = COALESCE(excluded.context_used, sessions.context_used),
             context_max       = COALESCE(excluded.context_max, sessions.context_max),
             active_runtime_id = COALESCE(excluded.active_runtime_id, sessions.active_runtime_id),
+            -- New agent activity means the session lives again: an erased
+            -- (archived) session reappears in lists without user action.
+            archived        = 0,
             updated_at        = excluded.updated_at",
     )
     .bind(&id)
@@ -280,6 +283,7 @@ pub async fn ingest_event(
             snap,
         )
         .await?;
+        unerase_session(pool, &session_id).await?;
         // Browsers hold the replaced fragments: fan out the authoritative
         // snapshot itself so their transcripts rebuild from it in place.
         fanout_event(
@@ -373,6 +377,12 @@ pub async fn ingest_event(
     if inserted {
         fanout_event(st, &session_id, runtime_id, frame.seq, &kind, class, &payload).await;
         apply_session_meta(st, &session_id, &kind, &payload).await;
+        // An erased (archived-away) session re-pops the moment the agent
+        // reports real activity for it again. Runs before the summary
+        // broadcast below so browsers see archived=false immediately.
+        if matches!(class, EventClass::Canonical) {
+            unerase_session(pool, &session_id).await?;
+        }
         if kind == "message.end" {
             if let Some(cmd_id) = payload.get("command_id").and_then(|v| v.as_str()) {
                 crate::dispatch::complete_by_tag(st, cmd_id).await;
@@ -390,6 +400,16 @@ pub async fn ingest_event(
 
 fn snapshot_request(reason: &str) -> Value {
     json!({ "v": 1, "type": "snapshot.request", "reason": reason })
+}
+
+/// Erased sessions become visible again on new agent activity. No-op when the
+/// session is not archived, so the hot path stays a cheap indexed no-match.
+async fn unerase_session(pool: &SqlitePool, session_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE sessions SET archived = 0 WHERE id = ?1 AND archived = 1")
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 async fn current_ack(pool: &SqlitePool, runtime_id: &str) -> Result<i64, sqlx::Error> {
@@ -743,6 +763,47 @@ mod snapshot_tests {
         .fetch_all(&st.pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn activity_after_erase_reappears_session() {
+        let st = state().await;
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev("rt_a", 1, json!({"kind":"message.end","class":"canonical","message_id":"m1","role":"user","text":"first"})),
+        )
+        .await
+        .unwrap();
+        let sid: String = sqlx::query_scalar("SELECT id FROM sessions WHERE native_id = 'native-a'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        // Erased: the row is archived away from the default list.
+        sqlx::query("UPDATE sessions SET archived = 1 WHERE id = ?1")
+            .bind(&sid)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        // New agent activity must bring it back without user action.
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev("rt_a", 2, json!({"kind":"message.end","class":"canonical","message_id":"m2","role":"assistant","text":"second"})),
+        )
+        .await
+        .unwrap();
+        let archived: i64 = sqlx::query_scalar("SELECT archived FROM sessions WHERE id = ?1")
+            .bind(&sid)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(archived, 0, "agent activity must re-pop an erased session");
+        assert_eq!(canonical_texts(&st).await, ["first".to_string(), "second".to_string()]);
     }
 
     #[tokio::test]
