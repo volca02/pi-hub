@@ -171,7 +171,7 @@ export function loadConfig(dir = hubDir()): LoadedConfig {
 }
 
 export function writeConfig(config: HubConfig, dir = hubDir()): void {
-  const err = validateEndpoint(config.endpoint);
+  const err = validateEndpoint(config.endpoint, config.allow_insecure === true);
   if (err) throw new Error(err);
   ensureHubDir(dir);
   atomicWrite(path.join(dir, "config.json"), JSON.stringify(config, null, 2) + "\n", 0o600);

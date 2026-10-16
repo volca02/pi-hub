@@ -429,3 +429,40 @@ test("close() is idempotent and kills timers", () => {
   h.clock.advance(60000);
   expect(h.sent().length).toBe(before); // no heartbeats after close
 });
+
+// ---------------------------------------------------------------------------
+// wire accounting is UTF-8 BYTES, not UTF-16 code units
+// ---------------------------------------------------------------------------
+
+test("cjk frame that passes .length but exceeds max_frame_bytes on the wire is never sent", async () => {
+  const h = harness();
+  handshake(h, { max_frame_bytes: 65536 });
+  // 40k code units = 120k UTF-8 bytes. The pre-fix guard compared .length
+  // against the byte limit, sent it anyway, and axum's max_message_size then
+  // killed the connection silently -> endless reconnect storm with a CJK-heavy
+  // session. The byte-accurate guard must drop it and arm resync instead.
+  const cjk = "日".repeat(40000);
+  h.buffer.push({
+    ev: { kind: "message.end", class: "canonical", payload: { message_id: "m1", role: "assistant", text: cjk } },
+    bytes: cjk.length,
+  });
+  h.worker.kick();
+  await settle();
+  const evFrames = h.sent().filter((f) => f.type === "event");
+  expect(evFrames.length).toBe(0);
+  expect(h.errors.some((e) => e.includes("max_frame_bytes"))).toBe(true);
+});
+
+test("same-size ascii frame is within budget and goes out", async () => {
+  const h = harness();
+  handshake(h, { max_frame_bytes: 65536 });
+  const ascii = "a".repeat(40000);
+  h.buffer.push({
+    ev: { kind: "message.end", class: "canonical", payload: { message_id: "m1", role: "assistant", text: ascii } },
+    bytes: ascii.length,
+  });
+  h.worker.kick();
+  await settle();
+  const evFrames = h.sent().filter((f) => f.type === "event");
+  expect(evFrames.length).toBe(1);
+});

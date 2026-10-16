@@ -215,6 +215,11 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
         <div className="meta flex items-center gap-1.5 py-0.5">
           <span className={cx("h-1.5 w-1.5 rounded-full", item.busy ? "bg-amber-500" : "bg-emerald-500")} />
           agent {item.busy ? "busy" : "idle"} · {fmtTime(item.ts)}
+          {typeof item.payload?.err === "string" && item.payload.err ? (
+            <span className="truncate text-red-500" title={item.payload.err}>
+              · {item.payload.err}
+            </span>
+          ) : null}
         </div>
       );
     case "session.meta":

@@ -7,6 +7,7 @@
 
 import type { Lifecycle } from "./lifecycle.ts";
 import type { HistoryMessage } from "./protocol.ts";
+import { frameByteLength } from "./protocol.ts";
 import { takePendingRemotePromptCmd } from "./lifecycle.ts";
 import type { ExtensionAPIT, ExtensionContextT, SessionEntryT, AgentMessageT } from "./pi-shim.js";
 
@@ -473,7 +474,7 @@ export function buildSnapshot(
   return { messages };
 
   function push(m: HistoryMessage): void {
-    total += m.text.length + (m.thinking?.length ?? 0);
+    total += frameByteLength(m.text) + (m.thinking ? frameByteLength(m.thinking) : 0);
     if (total > cap) return;
     messages.push(m);
   }

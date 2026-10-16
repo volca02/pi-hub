@@ -15,7 +15,7 @@
  * (which holds un-acked canonicals for replay after reconnect).
  */
 
-import { classOf, type EventClass, type EventKind, type OutboxEvent } from "./protocol.ts";
+import { classOf, frameByteLength, type EventClass, type EventKind, type OutboxEvent } from "./protocol.ts";
 
 export interface OutboxLimits {
   maxRecords: number;
@@ -83,7 +83,7 @@ export class Outbox {
     const ev: OutboxEvent = { kind, class: cls, payload };
     let bytes: number;
     try {
-      bytes = JSON.stringify(ev).length;
+      bytes = frameByteLength(JSON.stringify(ev));
     } catch {
       return false; // non-serializable payload; drop defensively
     }
@@ -124,7 +124,7 @@ export class Outbox {
     const tp = target.ev.payload as { text?: string };
     const add = typeof p.text === "string" ? p.text : "";
     const combined = `${tp.text ?? ""}${add}`;
-    const newBytes = target.bytes + add.length + 1;
+    const newBytes = target.bytes + frameByteLength(add) + 1;
     if (newBytes > this.limits.maxBytes) return false;
     tp.text = combined;
     this.bytes += newBytes - target.bytes;

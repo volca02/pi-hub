@@ -21,7 +21,7 @@ import { ConnectionWorker, type TickHandle, type WebSocketFactory } from "./conn
 import { Outbox, type OutboxRecord } from "./outbox.ts";
 import { buildSnapshot } from "./events.ts";
 import { CommandExecutor, Dispatch } from "./dispatch.ts";
-import { classOf } from "./protocol.ts";
+import { classOf, frameByteLength } from "./protocol.ts";
 import type {
   CommandExecuteFrame,
   CommandStatusValue,
@@ -301,7 +301,7 @@ export class Lifecycle {
         };
         let bytes: number;
         try {
-          bytes = JSON.stringify(ev).length;
+          bytes = frameByteLength(JSON.stringify(ev));
         } catch {
           return; // non-serializable: drop defensively, resync stays armed
         }
@@ -317,6 +317,11 @@ export class Lifecycle {
         if (this.gen !== gen) return;
         this.status.setWorkerState(s);
         this.updatePending();
+        if (s === "synced" && this.lastError && CONN_ERROR_RE.test(this.lastError)) {
+          // A connection-class error healed itself: clear it everywhere.
+          this.lastError = "";
+          this.publishPresence();
+        }
       },
       onAuthFailure: () => {
         /* worker stopped itself; /hub-setup or /hub-reconnect restarts it */
@@ -385,7 +390,7 @@ export class Lifecycle {
         const payload = messages === snap.messages ? snap : { ...snap, messages };
         let size: number;
         try {
-          size = JSON.stringify(payload).length;
+          size = frameByteLength(JSON.stringify(payload));
         } catch {
           return { messages: [] };
         }
@@ -425,7 +430,18 @@ export class Lifecycle {
   setBusy(busy: boolean): void {
     if (this.busy === busy) return;
     this.busy = busy;
-    this.enqueue("agent.state", { busy });
+    this.publishPresence();
+  }
+
+  /**
+   * Publish agent.state presence, carrying the current error text when set.
+   * This is how connection faults reach the server/web view: a client whose
+   * socket keeps dying used to be invisible outside its own TUI.
+   */
+  private publishPresence(): void {
+    const payload: Record<string, unknown> = { busy: this.busy };
+    if (this.lastError) payload.err = this.lastError;
+    this.enqueue("agent.state", payload);
   }
 
   setSessionMeta(meta: {
@@ -510,6 +526,9 @@ export class Lifecycle {
   setLastError(msg: string): void {
     this.lastError = `${this.nowFn()}: ${msg}`;
     this.logf(msg);
+    // Best effort: while the transport is down this just queues presence
+    // (latest-wins), delivered on the next successful connect.
+    this.publishPresence();
   }
 
   /** Full plain snapshot for /hub-doctor. Contains no secrets. */
@@ -543,6 +562,9 @@ export class Lifecycle {
 
 const TRANSIENT_BATCH_MS = 150;
 const BATCHED_TRANSIENT_KINDS = new Set(["message.delta", "tool.update"]);
+
+// Transport-class failures that self-heal once the worker reports "synced".
+const CONN_ERROR_RE = /^(\d+:\s*)?(connection closed|send failed|stale connection|websocket create failed|no WebSocket|connection replaced)/;
 
 /** command id of the remote prompt whose user message is about to be echoed */
 let pendingRemotePromptCmd: string | null = null;

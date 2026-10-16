@@ -18,6 +18,7 @@ import {
   decodeFrame,
   encodeFrame,
   EXTENSION_VERSION,
+  frameByteLength,
   PROTOCOL_VERSION,
   type CommandExecuteFrame,
   type HelloOkFrame,
@@ -430,7 +431,7 @@ export class ConnectionWorker {
       const seq = typeof rec.seq === "number" ? rec.seq : this.seq + 1;
       const frame = buildEventFrame(this.deps.runtimeId, seq, rec.ev, session);
       const text = encodeFrame(frame);
-      if (text.length > this.maxFrameBytes) {
+      if (frameByteLength(text) > this.maxFrameBytes) {
         buf.splice(idx, 1); // never re-send the identical oversized frame
         if (classOf(rec.ev.kind) === "canonical") {
           if (isSnapshot) {
@@ -578,6 +579,10 @@ export class ConnectionWorker {
       this.deps.setLastError("connection replaced by newer runtime connection");
       // still reconnect: the newer connection is us after a reload; the server
       // bumps epochs, and our hello will simply take over again.
+    } else if (code !== 1000 && code !== 1005) {
+      // Surface abnormal closes (4008 policy/oversize, 1006 network drop, ...)
+      // beyond the TUI: lifecycle republishes presence carrying this message.
+      this.deps.setLastError(`connection closed (code ${code})`);
     }
     this.scheduleReconnect();
   }

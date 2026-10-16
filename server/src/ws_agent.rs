@@ -35,7 +35,10 @@ pub async fn h_agent_ws(
     };
     // Authentication is complete at this point: the upgrade itself cannot fail
     // for reasons we care about, so this is the accepted-connection path.
-    ws.max_message_size(st.cfg.max_event_bytes)
+    // 4x headroom on purpose: at exactly max_event_bytes axum kills oversized
+    // connections silently. Letting them through lets handle_text log a warn
+    // and close with a policy code, so the failure is visible in server logs.
+    ws.max_message_size(st.cfg.max_event_bytes.saturating_mul(4))
         .on_upgrade(move |socket| run_agent(st, socket, auth))
 }
 
@@ -267,6 +270,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
                 Some(Ok(Message::Binary(b))) => {
                     silent_ticks = 0;
                     if b.len() > st.cfg.max_event_bytes {
+                        tracing::warn!(runtime_id, len = b.len(), "oversized ws frame (binary)");
                         let _ = send_frame(&otx, &close_frame(CLOSE_POLICY));
                         break;
                     }

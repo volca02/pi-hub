@@ -262,6 +262,20 @@ export function encodeFrame(frame: unknown): string {
   return JSON.stringify(frame);
 }
 
+const frameEncoder = new TextEncoder();
+
+/**
+ * Wire size of a string in UTF-8 bytes. Server limits (max_frame_bytes /
+ * max_message_size) count BYTES; JS string length counts UTF-16 units, which
+ * under-counts CJK/emoji/box-drawing by 2-4x. Comparing `.length` to a byte
+ * limit sends oversized frames that axum kills silently mid-connection - a
+ * reconnect storm indistinguishable from a network fault. Always measure
+ * frames with this before comparing to a byte limit.
+ */
+export function frameByteLength(s: string): number {
+  return frameEncoder.encode(s).length;
+}
+
 function isObj(x: unknown): x is Record<string, unknown> {
   return typeof x === "object" && x !== null && !Array.isArray(x);
 }
