@@ -20,6 +20,54 @@ body,
   height: 100%;
 }
 
+/* Mobile browser toolbars: height:100% resolves to the large viewport and
+   buries the composer under the URL bar. dvh tracks the visible area as the
+   toolbar collapses and the keyboard opens. */
+@supports (height: 100dvh) {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+  }
+}
+
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  touch-action: manipulation;
+  @apply bg-zinc-100 text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+}
+
+/* any scrollable pane: stop scroll chaining into pull-to-refresh */
+.overflow-y-auto,
+.overflow-x-auto {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* notched devices: keep controls out of the home indicator / status bar */
+.safe-b {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.safe-t {
+  padding-top: env(safe-area-inset-top);
+}
+
+@media (pointer: coarse) {
+  /* touch targets: the dense 24px chips/buttons are too small for fingers */
+  button {
+    min-height: 34px;
+    min-width: 34px;
+  }
+  /* iOS auto-zooms the page on focus for anything under 16px */
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
 body {
   margin: 0;
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -54,6 +102,95 @@ pre,
   font-size: 12.5px;
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+
+/* highlight.js token palette (lib/common build): quiet in light text, hue
+   only on structure; both schemes keep >= 4.5:1 against code backgrounds */
+.hljs-comment,
+.hljs-quote {
+  color: #6b7280;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-type {
+  color: #8250df;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-addition {
+  color: #116329;
+}
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet {
+  color: #953800;
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-section {
+  color: #0550ae;
+  font-weight: 600;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-name {
+  color: #953800;
+}
+.hljs-built_in,
+.hljs-class .hljs-title,
+.hljs-title.class_ {
+  color: #0550ae;
+}
+.hljs-meta,
+.hljs-deletion {
+  color: #cf222e;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 700;
+}
+html.dark .hljs-comment,
+html.dark .hljs-quote {
+  color: #8b949e;
+}
+html.dark .hljs-keyword,
+html.dark .hljs-selector-tag,
+html.dark .hljs-literal,
+html.dark .hljs-type {
+  color: #d2a8ff;
+}
+html.dark .hljs-string,
+html.dark .hljs-regexp,
+html.dark .hljs-addition {
+  color: #7ee787;
+}
+html.dark .hljs-number,
+html.dark .hljs-symbol,
+html.dark .hljs-bullet,
+html.dark .hljs-attr,
+html.dark .hljs-attribute,
+html.dark .hljs-variable,
+html.dark .hljs-template-variable,
+html.dark .hljs-name {
+  color: #ffa657;
+}
+html.dark .hljs-title,
+html.dark .hljs-title.function_,
+html.dark .hljs-section,
+html.dark .hljs-built_in,
+html.dark .hljs-class .hljs-title,
+html.dark .hljs-title.class_ {
+  color: #79c0ff;
+}
+html.dark .hljs-meta,
+html.dark .hljs-deletion {
+  color: #ff7b72;
 }
 .md p,
 .md li {

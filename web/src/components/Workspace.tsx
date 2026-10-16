@@ -3,17 +3,39 @@ import type { EventRow } from "../types";
 import { hubSocket } from "../lib/ws";
 import { navigate } from "../lib/router";
 import { useHub } from "../lib/hub";
+import { api, errMsg } from "../lib/api";
 import Sidebar from "./Sidebar";
 import Conversation from "./Conversation";
 import Composer from "./Composer";
-import ContextPanel from "./ContextPanel";
-import { Button, cx } from "./ui";
+import { cx } from "./ui";
 
 export default function Workspace({ route }: { route: string[] }) {
   const hub = useHub();
-  const [drawer, setDrawer] = useState<"none" | "sidebar" | "context">("none");
+  const [drawer, setDrawer] = useState<"none" | "sidebar">("none");
   const [refreshKey, setRefreshKey] = useState(0);
   const tailRef = useRef<((ev: EventRow) => void) | null>(null);
+
+  /* desktop sidebar collapse (persisted); on phones the same control toggles
+     the drawer — the floating tab lives on the panel's right edge */
+  const [navOpen, setNavOpen] = useState(() => localStorage.getItem("pihub.nav") !== "0");
+  const [wide, setWide] = useState(() => window.matchMedia("(min-width: 1024px)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const on = () => setWide(mq.matches);
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  }, []);
+  const navShown = wide ? navOpen : drawer === "sidebar";
+  const toggleNav = () => {
+    if (wide) {
+      setNavOpen((v) => {
+        localStorage.setItem("pihub.nav", v ? "0" : "1");
+        return !v;
+      });
+    } else {
+      setDrawer((d) => (d === "sidebar" ? "none" : "sidebar"));
+    }
+  };
 
   const selectedId = route[0] === "sessions" ? (route[1] ?? null) : null;
 
@@ -39,10 +61,15 @@ export default function Workspace({ route }: { route: string[] }) {
     if (first) navigate(`/sessions/${first.id}`);
   }, [selectedId, hub.sessions]);
 
+  /* the drawer is per-selection UI state; do NOT depend on `hub` here — its
+     value changes on every socket frame, which would close an open drawer
+     a moment after the user opened it */
   useEffect(() => {
-    if (!selectedId) return;
-    setDrawer("none");
-    void hub.loadCommands(selectedId);
+    if (selectedId) setDrawer("none");
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (selectedId) void hub.loadCommands(selectedId);
   }, [selectedId, hub]);
 
   const registerTail = useCallback((fn: (ev: EventRow) => void) => {
@@ -67,14 +94,49 @@ export default function Workspace({ route }: { route: string[] }) {
 
   const commands = (selectedId && hub.commands[selectedId]) || [];
   const busy = commands.some((c) => c.status === "executing" || c.status === "acknowledged");
+  const [cmdError, setCmdError] = useState<string | null>(null);
+
+  const sendInterrupt = useCallback(async () => {
+    if (!selectedId) return;
+    try {
+      const idem = `${Date.now().toString(36)}-int`;
+      await api.post(`/sessions/${encodeURIComponent(selectedId)}/commands`, {
+        kind: "interrupt",
+        payload: {},
+        idempotency_key: idem,
+      });
+      setCmdError(null);
+      void hub.loadCommands(selectedId);
+    } catch (e) {
+      setCmdError(errMsg(e));
+    }
+  }, [selectedId, hub]);
 
   const reload = () => {
     if (selectedId) void hub.loadCommands(selectedId);
     setRefreshKey((k) => k + 1);
   };
 
+  const sendArchive = useCallback(async () => {
+    if (!selectedId || !session) return;
+    try {
+      await api.post(`/sessions/${encodeURIComponent(selectedId)}/archive`, {
+        archived: !session.archived,
+      });
+      setCmdError(null);
+      await hub.refresh();
+    } catch (e) {
+      setCmdError(errMsg(e));
+    }
+  }, [selectedId, session, hub]);
+
   return (
-    <div className="grid min-h-0 flex-1 lg:grid-cols-[17rem_minmax(0,1fr)] xl:grid-cols-[17rem_minmax(0,1fr)_21rem]">
+    <div
+      className={cx(
+        "relative grid min-h-0 flex-1",
+        navOpen ? "lg:grid-cols-[17rem_minmax(0,1fr)]" : "lg:grid-cols-[0px_minmax(0,1fr)]",
+      )}
+    >
       {/* backdrop for mobile drawers */}
       {drawer !== "none" ? (
         <div
@@ -90,23 +152,34 @@ export default function Workspace({ route }: { route: string[] }) {
         selectedId={selectedId}
         onSelect={(id) => navigate(`/sessions/${id}`)}
         onRefresh={() => hub.refresh()}
+        onClose={() => setDrawer("none")}
         className={cx(
           "min-h-0 border-r border-zinc-200 dark:border-zinc-800",
           "fixed inset-y-0 left-0 z-40 w-[19rem] max-w-[85vw] transition-transform lg:static lg:z-auto lg:w-auto lg:translate-x-0",
           drawer === "sidebar" ? "translate-x-0" : "-translate-x-full",
+          !navOpen && "lg:hidden",
         )}
       />
 
+      {/* floating panel edge toggle: opens/closes the sessions panel, hovers
+          over the center area at its right border */}
+      <button
+        type="button"
+        onClick={toggleNav}
+        aria-label="Toggle sessions panel"
+        title="Toggle sessions panel"
+        className={cx(
+          "absolute top-1/2 z-50 flex h-12 w-5 -translate-y-1/2 items-center justify-center",
+          "rounded-r-md border border-l-0 border-zinc-300 bg-white/95 text-[11px] text-zinc-500 shadow-sm",
+          "hover:bg-white hover:text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800/95 dark:text-zinc-400 dark:hover:bg-zinc-700",
+          "transition-[left] duration-200",
+          navShown ? "left-[19rem] lg:left-[17rem]" : "left-0",
+        )}
+      >
+        {navShown ? "‹" : "›"}
+      </button>
+
       <main className="flex min-h-0 min-w-0 flex-col">
-        <div className="flex items-center gap-2 border-b border-zinc-200 px-2 py-1.5 lg:hidden dark:border-zinc-800">
-          <Button size="sm" onClick={() => setDrawer(drawer === "sidebar" ? "none" : "sidebar")}>
-            Sessions
-          </Button>
-          <Button size="sm" onClick={() => setDrawer(drawer === "context" ? "none" : "context")}>
-            Details
-          </Button>
-          {!hub.wsConnected ? <span className="meta">socket offline</span> : null}
-        </div>
 
         {session ? (
           <>
@@ -115,17 +188,26 @@ export default function Workspace({ route }: { route: string[] }) {
               session={session}
               refreshKey={refreshKey}
               registerTail={registerTail}
-            />
-            <Composer
-              session={session}
               commands={commands}
               capabilities={capabilities}
               busy={busy}
+              onInterrupt={() => void sendInterrupt()}
+              onArchive={() => void sendArchive()}
+              onCommandsChanged={reload}
+            />
+            <Composer
+              session={session}
+              capabilities={capabilities}
               onSubmitted={() => {
                 reload();
                 void hub.refresh();
               }}
             />
+            {cmdError ? (
+              <p role="alert" className="border-t border-red-500/30 bg-red-500/10 px-3 py-1 text-xs text-red-600 dark:text-red-400">
+                {cmdError}
+              </p>
+            ) : null}
           </>
         ) : (
           <div className="flex flex-1 items-center justify-center p-6">
@@ -139,23 +221,6 @@ export default function Workspace({ route }: { route: string[] }) {
           </div>
         )}
       </main>
-
-      {session ? (
-        <ContextPanel
-          session={session}
-          installation={installation}
-          commands={commands}
-          busy={busy}
-          onChanged={reload}
-          className={cx(
-            "border-l border-zinc-200 dark:border-zinc-800",
-            "fixed inset-y-0 right-0 z-40 w-[20rem] max-w-[90vw] transition-transform xl:static xl:z-auto xl:w-auto xl:translate-x-0",
-            drawer === "context" ? "translate-x-0" : "translate-x-full xl:translate-x-0",
-          )}
-        />
-      ) : (
-        <div className="hidden xl:block" />
-      )}
     </div>
   );
 }

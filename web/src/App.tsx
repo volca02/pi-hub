@@ -136,7 +136,7 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
 
   return (
     <div className="flex h-full min-w-0 flex-col overflow-x-clip">
-      <header className="flex shrink-0 items-center gap-1 border-b border-zinc-200 bg-white px-2 py-1.5 sm:gap-2 sm:px-3 dark:border-zinc-800 dark:bg-zinc-900">
+      <header className="safe-t flex shrink-0 items-center gap-1 border-b border-zinc-200 bg-white px-2 py-1.5 sm:gap-2 sm:px-3 dark:border-zinc-800 dark:bg-zinc-900">
         <span className="mono shrink-0 text-sm font-semibold tracking-tight">Pi Hub</span>
         {/* Swipe-scrollable on narrow screens: nav never squeezes the rest
             of the bar away (finger scrolling for the bar itself). */}

@@ -94,6 +94,9 @@ function toolEnd(ev: EventRow): TranscriptItem {
     ...newItem(ev, "tool"),
     toolCallId: p.tool_call_id,
     name: p.name ?? "tool",
+    // chain entries carry args on tool.end (pi stores them on the assistant
+    // entry; ChainIndex copies them over); live flows get them from tool.start
+    args: typeof p.args === "string" ? p.args : "",
     output: p.output ?? "",
     isError: !!p.is_error,
     toolDone: true,
@@ -125,6 +128,20 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
   let busy = t.busy;
   let gap = t.gap;
   const p = asObj(ev.payload);
+
+  // Chain row (docs/sync-diff-design.md): the durable entry replaces the
+  // streamed scratch rows it finalized. Their ids ride in `replaces`; tool
+  // items are NOT dropped - the chain tool.end merges into them in place and
+  // keeps the args/updates that only the live tool.start carried.
+  if (p.chain === true && Array.isArray(p.replaces)) {
+    const kill = new Set((p.replaces as unknown[]).filter((x): x is string => typeof x === "string"));
+    if (kill.size > 0) {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const it = items[i];
+        if (it.messageId && kill.has(it.messageId)) items.splice(i, 1);
+      }
+    }
+  }
 
   switch (ev.kind) {
     case "message.start": {
@@ -219,7 +236,7 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       const it = toolEnd(ev);
       if (prev) {
         it.updates = prev.updates;
-        it.args = prev.args;
+        it.args = it.args || prev.args;
         items[items.indexOf(prev)] = it;
       } else {
         items.push(it);
@@ -229,18 +246,20 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     case "agent.state": {
       const ap = p as unknown as AgentStatePayload;
       busy = !!ap.busy;
-      const it = { ...newItem(ev, "agent.state"), busy, payload: p };
-      // Consecutive identical presence rows collapse into one (updated in
-      // place): a reconnect storm used to fill the transcript with "agent
-      // idle" + the same connection error over and over.
+      // Presence rows are NOT conversation content: inline "agent idle" lines
+      // read as a live status claim and stale ones contradict the header badge.
+      // Only connection errors stay visible (real events); they clear when
+      // presence reports healthy again. Live state = header badge.
+      const err = typeof ap.err === "string" && ap.err ? ap.err : null;
       const last = items[items.length - 1];
-      if (
-        last &&
-        last.kind === "agent.state" &&
-        !!last.payload?.busy === busy &&
-        String(last.payload?.err ?? "") === String(ap.err ?? "")
-      ) {
-        items[items.length - 1] = { ...it, events: last.events.concat(ev) };
+      const lastState = last && last.kind === "agent.state" ? last : null;
+      if (!err) {
+        if (lastState) items.pop();
+        break;
+      }
+      const it = { ...newItem(ev, "agent.state"), busy, payload: p };
+      if (lastState && String(lastState.payload?.err ?? "") === err) {
+        items[items.length - 1] = { ...it, events: lastState.events.concat(ev) };
       } else {
         items.push(it);
       }
@@ -251,11 +270,20 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       break;
     }
     case "session.compact": {
+      if (p.chain === true) {
+        // Durable compaction marker: drop the streamed one(s) it replaces.
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i].kind === "session.compact") items.splice(i, 1);
+        }
+      }
       items.push({ ...newItem(ev, "session.compact"), payload: p });
       break;
     }
     case "user.queued": {
-      items.push({ ...newItem(ev, "user.queued"), payload: p });
+      // Not rendered: these rows (old extensions) echo hub-queued prompts from
+      // the moment they were taken. The live UI shows pending prompts from the
+      // command itself (QueuedEcho, with cancel) and the real user bubble
+      // replaces it on consumption — stale rows only cause déjà vu.
       break;
     }
     case "history.snapshot": {

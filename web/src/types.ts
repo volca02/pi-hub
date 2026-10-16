@@ -59,6 +59,7 @@ export interface SessionSummary {
   last_event_at: string | null;
   gap: boolean;
   pending_commands: number;
+  busy?: boolean;
 }
 
 export type EventClass = "canonical" | "intermediate" | "presence" | string;
@@ -135,6 +136,7 @@ export interface ToolEndPayload {
   name: string;
   is_error: boolean;
   output?: string;
+  args?: string; // chain entries carry the call args (pi keeps them on the assistant entry)
 }
 export interface AgentStatePayload {
   busy: boolean;

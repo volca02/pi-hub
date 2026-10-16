@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Installation, Runtime, SessionSummary } from "../types";
-import { Badge, Dot, Input, cx } from "./ui";
+import { Badge, Button, Dot, Input, cx } from "./ui";
 import { api, errMsg } from "../lib/api";
 import { relTime, sessionLabel } from "../lib/util";
 
@@ -95,6 +95,7 @@ export default function Sidebar({
   selectedId,
   onSelect,
   onRefresh,
+  onClose,
   className,
 }: {
   sessions: SessionSummary[];
@@ -102,6 +103,7 @@ export default function Sidebar({
   selectedId: string | null;
   onSelect: (id: string) => void;
   onRefresh: () => void;
+  onClose?: () => void;
   className?: string;
 }) {
   const [q, setQ] = useState("");
@@ -153,13 +155,26 @@ export default function Sidebar({
 
   return (
     <div className={cx("flex min-h-0 flex-col bg-zinc-50 dark:bg-zinc-900/60", className)}>
-      <div className="border-b border-zinc-200 p-2 dark:border-zinc-800">
+      <div className="flex items-center gap-1 border-b border-zinc-200 p-2 dark:border-zinc-800">
         <Input
+          className="min-w-0 flex-1"
           placeholder="Search sessions, machines, paths…  ( / )"
           id="session-search"
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
+        {onClose ? (
+          <Button
+            className="lg:hidden"
+            size="sm"
+            variant="ghost"
+            onClick={onClose}
+            tooltip="Close"
+            aria-label="Close"
+          >
+            ✕
+          </Button>
+        ) : null}
       </div>
       <nav className="min-h-0 flex-1 overflow-y-auto px-1.5 py-2">
         {groups.length === 0 ? (

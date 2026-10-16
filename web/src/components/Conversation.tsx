@@ -1,11 +1,14 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
 import { buildTranscript, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
-import type { EventRow, SessionSummary } from "../types";
+import type { Command, EventRow, SessionSummary } from "../types";
 import { Badge, Button, Collapsible, CopyButton, Spinner, cx } from "./ui";
 import { fmtTime, relTime, sessionLabel } from "../lib/util";
+import { highlight, looksLikeDiff } from "../lib/hl";
+import { presentTool } from "../lib/toolformat";
+import { DiffView } from "./DiffView";
 
 const PAGE = 200;
 
@@ -18,10 +21,22 @@ export default function Conversation({
   session,
   refreshKey,
   registerTail,
+  commands,
+  capabilities,
+  busy,
+  onInterrupt,
+  onArchive,
+  onCommandsChanged,
 }: {
   session: SessionSummary;
   refreshKey: number;
   registerTail: (fn: (ev: EventRow) => void) => void;
+  commands: Command[];
+  capabilities: string[];
+  busy: boolean;
+  onInterrupt: () => void;
+  onArchive: () => void;
+  onCommandsChanged: () => void;
 }) {
   const [loaded, setLoaded] = useState<Loaded>({ events: [], hasMore: false });
   const [live, setLive] = useState<EventRow[]>([]);
@@ -49,11 +64,13 @@ export default function Conversation({
     setError(null);
     setLive([]);
     api
-      .get<{ events: EventRow[] }>(`/sessions/${encodeURIComponent(session.id)}/events?limit=${PAGE}`)
+      .get<{ events: EventRow[]; has_more?: boolean }>(
+        `/sessions/${encodeURIComponent(session.id)}/events?limit=${PAGE}`,
+      )
       .then((res) => {
         if (!alive) return;
         const events = Array.isArray(res?.events) ? res.events : [];
-        setLoaded({ events, hasMore: events.length >= PAGE });
+        setLoaded({ events, hasMore: res.has_more ?? events.length >= PAGE });
       })
       .catch((e: unknown) => alive && setError(errMsg(e)))
       .finally(() => alive && setLoading(false));
@@ -77,13 +94,13 @@ export default function Conversation({
     if (!first) return;
     setOlder(true);
     try {
-      const res = await api.get<{ events: EventRow[] }>(
+      const res = await api.get<{ events: EventRow[]; has_more?: boolean }>(
         `/sessions/${encodeURIComponent(session.id)}/events?limit=${PAGE}&before=${first.id}`,
       );
       const olderEvents = Array.isArray(res?.events) ? res.events : [];
       setLoaded((prev) => ({
         events: olderEvents.concat(prev.events),
-        hasMore: olderEvents.length >= PAGE,
+        hasMore: res.has_more ?? olderEvents.length >= PAGE,
       }));
     } catch (e) {
       setError(errMsg(e));
@@ -117,26 +134,69 @@ export default function Conversation({
 
   const gap = transcript.gap || session.gap;
 
+  /* hub-held commands that still deserve a transcript echo (see QueuedEcho).
+     Includes `executing`: between dispatch and pi consuming the message the
+     command is the only proof it exists — completion (text-matched on the
+     consumed user message) removes the echo exactly when the real bubble
+     appears. Until then, hide echoes whose text already shows as a user
+     bubble (legacy flows complete at turn end, not consumption). */
+  const normText = (s: string) => s.replace(/\s+/g, " ").trim();
+  const userBubbles = useMemo(
+    () =>
+      new Set(
+        transcript.items
+          .filter((i) => i.kind === "message" && i.role === "user")
+          .map((i) => normText((i.blocks ?? []).filter((b) => b.type === "text").map((b) => b.text).join(" "))),
+      ),
+    [transcript],
+  );
+  const queued = commands
+    .filter(
+      (c) =>
+        c.kind === "prompt" &&
+        ["pending", "dispatched", "acknowledged", "executing"].includes(c.status) &&
+        !userBubbles.has(normText(typeof c.payload?.text === "string" ? c.payload.text : "")),
+    )
+    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+  const others = commands.filter(
+    (c) => c.kind !== "prompt" && ["pending", "dispatched", "acknowledged", "executing", "failed", "unknown"].includes(c.status),
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="shrink-0 border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
-        <div className="flex items-baseline gap-2">
-          <h1 className="truncate text-sm font-semibold">
-            {sessionLabel(session)}
-          </h1>
-          <Badge tone={session.state === "active" ? "green" : session.state === "offline" ? "amber" : "zinc"}>
-            {session.state}
-          </Badge>
+      <header className="flex min-w-0 shrink-0 items-center gap-2 border-b border-zinc-200 px-3 py-1.5 dark:border-zinc-800">
+        <h1 className="max-w-[45%] shrink-0 truncate text-[13px] font-semibold leading-none" title={sessionLabel(session)}>
+          {sessionLabel(session)}
+        </h1>
+        <Badge className="shrink-0" tone={session.state === "active" ? "green" : session.state === "offline" ? "amber" : "zinc"}>
+          {session.state}
+        </Badge>
+        <div
+          className="mono min-w-0 flex-1 truncate text-[10px] leading-none text-zinc-500 dark:text-zinc-400"
+          title={`${session.machine_name || "—"} · ${session.cwd || "—"} · model ${session.model || "—"}${session.thinking_level ? ` · think ${session.thinking_level}` : ""} · last event ${relTime(session.last_event_at)}`}
+        >
+          {session.machine_name || "—"} · {session.cwd || "—"}
+          {session.model ? ` · ${session.model}` : ""} · {relTime(session.last_event_at)}
         </div>
-        <div className="mono mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
-          <span title="machine">{session.machine_name || "—"}</span>
-          <span title="cwd" className="max-w-[46ch] truncate">
-            {session.cwd || "—"}
-          </span>
-          <span title="model">{session.model || "—"}</span>
-          {session.thinking_level ? <span title="thinking">think: {session.thinking_level}</span> : null}
-          <span title="last event">last event {relTime(session.last_event_at)}</span>
-        </div>
+        <button
+          type="button"
+          onClick={onArchive}
+          title={session.archived ? "Bring this session back" : "Archive (hide) this session"}
+          className="shrink-0 rounded px-1.5 py-1 text-[10px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-300"
+        >
+          {session.archived ? "unarchive" : "archive"}
+        </button>
+        {capabilities.includes("interrupt") && (session.busy || busy) ? (
+          <Button
+            variant="danger"
+            size="sm"
+            className="shrink-0"
+            tooltip="Abort what Pi is generating right now"
+            onClick={onInterrupt}
+          >
+            ■ stop
+          </Button>
+        ) : null}
       </header>
 
       {gap ? (
@@ -178,7 +238,50 @@ export default function Conversation({
         {transcript.items.map((item) => (
           <Item key={item.key} item={item} />
         ))}
+
+        {queued.map((c) => (
+          <QueuedEcho
+            key={c.id}
+            cmd={c}
+            onCancel={async () => {
+              try {
+                await api.post(`/commands/${encodeURIComponent(c.id)}/cancel`);
+              } catch (e) {
+                /* surfaced on next commands refresh as error state */
+              }
+              onCommandsChanged();
+            }}
+          />
+        ))}
+        {others.map((c) => (
+          <div key={c.id} className="meta flex justify-center">
+            {c.kind} · {c.status}
+            {c.error ? ` · ${c.error}` : ""}
+          </div>
+        ))}
       </div>
+    </div>
+  );
+}
+
+/* hub-side echoes for commands the hub still holds: a sent prompt that Pi has
+   not picked up yet must be visible in the transcript, not in a badge strip */
+function QueuedEcho({ cmd, onCancel }: { cmd: Command; onCancel: () => void }) {
+  const text = typeof cmd.payload?.text === "string" ? (cmd.payload.text as string) : "";
+  const sending = cmd.status !== "pending";
+  return (
+    <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
+      <div className="flex items-center gap-2">
+        <span className="meta text-indigo-500 dark:text-indigo-400">
+          {sending ? "⏳ sending to pi…" : `⏳ queued${typeof cmd.position === "number" ? ` · #${cmd.position}` : ""}`}
+        </span>
+        {!sending ? (
+          <Button size="sm" variant="ghost" className="ml-auto" onClick={onCancel}>
+            cancel
+          </Button>
+        ) : null}
+      </div>
+      <p className="msg mt-0.5 line-clamp-3 text-zinc-600 dark:text-zinc-400">{text}</p>
     </div>
   );
 }
@@ -258,10 +361,10 @@ function MessageItem({ item }: { item: TranscriptItem }) {
   return (
     <article
       className={cx(
-        "rounded-lg border px-2.5 py-2",
+        "min-w-0",
         isUser
-          ? "border-indigo-500/30 bg-indigo-500/5"
-          : "border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900/70",
+          ? "rounded-lg border border-indigo-500/30 bg-indigo-500/5 px-2.5 py-2"
+          : "border-l-2 border-indigo-500/40 py-1 pl-3",
       )}
     >
       <header className="mb-1 flex flex-wrap items-center gap-1.5">
@@ -310,55 +413,83 @@ function MessageItem({ item }: { item: TranscriptItem }) {
 
 function ToolItem({ item }: { item: TranscriptItem }) {
   const updates = item.updates ?? [];
+  const output = [updates.join("\n"), item.output ?? ""].filter(Boolean).join("\n");
+  const pres = useMemo(
+    () => presentTool(item.name ?? "", item.args ?? "", output),
+    [item.name, item.args, output],
+  );
   return (
     <div
       className={cx(
-        "rounded-lg border px-2.5 py-1.5",
+        "min-w-0 rounded-md border px-2.5 py-1.5",
         item.isError
-          ? "border-red-500/40 bg-red-500/5"
-          : "border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/50",
+          ? "border-red-500/40 bg-red-500/10"
+          : "border-zinc-300/70 bg-zinc-300/30 dark:border-zinc-700/60 dark:bg-zinc-800/60",
       )}
     >
       <Collapsible
-        defaultOpen={true}
+        defaultOpen={false}
         summary={
           <span className="flex min-w-0 items-center gap-1.5">
-            <span className="mono text-[11px] font-semibold text-sky-700 dark:text-sky-400">
-              {item.name ?? "tool"}
+            <span
+              className="mono truncate text-[11px] font-semibold text-sky-800 dark:text-sky-300"
+              title={pres.title}
+            >
+              {pres.title}
             </span>
             <Badge tone={item.toolDone ? (item.isError ? "red" : "green") : "amber"}>
               {item.toolDone ? (item.isError ? "error" : "done") : "running"}
             </Badge>
-            <span className="meta truncate">{item.toolCallId?.slice(0, 10)}</span>
-            <span className="meta ml-auto">{fmtTime(item.ts)}</span>
+            {pres.preview ? (
+              <span className="meta hidden max-w-[34%] truncate sm:inline" title={pres.preview}>
+                {pres.preview}
+              </span>
+            ) : null}
+            <span className="meta ml-auto shrink-0">{fmtTime(item.ts)}</span>
           </span>
         }
       >
-        {item.args ? (
-          <>
-            <div className="meta">args</div>
-            <pre className="mono max-h-52 overflow-auto rounded bg-zinc-100 p-1.5 text-[11px] whitespace-pre-wrap dark:bg-zinc-800/70">
-              {item.args}
-            </pre>
-          </>
+        {pres.cmd ? (
+          <pre className="mono my-0.5 overflow-x-auto text-[11px] font-semibold leading-snug whitespace-pre-wrap text-zinc-800 dark:text-zinc-200">
+            {pres.cmd}
+          </pre>
         ) : null}
-        {updates.length > 0 ? (
-          <>
-            <div className="meta mt-1.5">output ({updates.length} updates)</div>
-            <pre className="mono max-h-52 overflow-auto rounded bg-zinc-100 p-1.5 text-[11px] whitespace-pre-wrap dark:bg-zinc-800/70">
-              {updates.join("\n")}
-            </pre>
-          </>
-        ) : null}
-        {item.output ? (
-          <>
-            <div className="meta mt-1.5">result</div>
-            <pre className="mono max-h-72 overflow-auto rounded bg-zinc-100 p-1.5 text-[11px] whitespace-pre-wrap dark:bg-zinc-800/70">
-              {item.output}
-            </pre>
-          </>
+        {pres.bodyKind === "diff" ? (
+          <DiffView
+            text={pres.body}
+            className="mt-1 max-h-[26rem] rounded bg-black/5 p-1.5 dark:bg-black/30"
+          />
+        ) : pres.body ? (
+          <ToolPre
+            text={pres.body}
+            lang={pres.bodyKind === "code" ? pres.lang : undefined}
+            max={pres.bodyKind === "code" ? "max-h-[26rem]" : "max-h-72"}
+          />
         ) : null}
       </Collapsible>
     </div>
+  );
+}
+
+/* tool payload block: unified diffs get line coloring, everything else gets
+   syntax highlighting when confidence allows, plain monospace otherwise */
+function ToolPre({ text, lang, max }: { text: string; lang?: string; max: string }) {
+  if (lang === undefined && looksLikeDiff(text)) {
+    return <DiffView text={text} className={cx("mt-0.5 rounded bg-black/5 p-1.5 dark:bg-black/30", max)} />;
+  }
+  return <ToolHl text={text} lang={lang} max={max} />;
+}
+
+function ToolHl({ text, lang, max }: { text: string; lang?: string; max: string }) {
+  const html = useMemo(() => highlight(text, lang), [text, lang]);
+  return (
+    <pre
+      className={cx(
+        "mono overflow-auto rounded bg-black/5 p-1.5 text-[11px] leading-snug whitespace-pre-wrap dark:bg-black/30",
+        max,
+      )}
+    >
+      {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : text}
+    </pre>
   );
 }
