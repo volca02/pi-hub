@@ -54,7 +54,8 @@ impl EventClass {
 /// Known `event.kind` values and their class. Unknown kinds are rejected.
 pub fn known_event_kind(kind: &str) -> Option<EventClass> {
     Some(match kind {
-        "message.start" | "message.delta" | "tool.update" | "user.queued" => EventClass::Intermediate,
+        "message.start" | "message.delta" | "tool.update" | "user.queued" | "agent.queue"
+        | "session.compacting" => EventClass::Intermediate,
         "message.end" | "tool.start" | "tool.end" | "session.meta" | "history.snapshot"
         | "history.gap" | "session.compact" => EventClass::Canonical,
         "agent.state" => EventClass::Presence,

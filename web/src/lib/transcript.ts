@@ -18,7 +18,7 @@ export interface TranscriptItem {
   seq: number;
   ts: string;
   /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
-  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "user.queued" | "error";
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "user.queued" | "error";
   /* message */
   messageId?: string;
   role?: string;
@@ -272,13 +272,33 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       break;
     }
     case "session.compact": {
-      if (p.chain === true) {
-        // Durable compaction marker: drop the streamed one(s) it replaces.
-        for (let i = items.length - 1; i >= 0; i--) {
-          if (items[i].kind === "session.compact") items.splice(i, 1);
+      // a durable marker (chain or live) ends the compaction: drop the live
+      // "compacting…" interleave and any streamed duplicates it replaces
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].kind === "session.compacting" || (p.chain === true && items[i].kind === "session.compact")) {
+          items.splice(i, 1);
         }
       }
       items.push({ ...newItem(ev, "session.compact"), payload: p });
+      break;
+    }
+    case "session.compacting": {
+      // live progress: the durable session.compact replaces it when done
+      items.push({ ...newItem(ev, "session.compacting"), payload: p });
+      break;
+    }
+    case "agent.queue": {
+      // pi's authoritative queue snapshot: latest stamp wins outright
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].kind === "agent.queue") items.splice(i, 1);
+      }
+      const q = p as { steering?: unknown; follow_up?: unknown };
+      const n =
+        (Array.isArray(q.steering) ? q.steering.length : 0) +
+        (Array.isArray(q.follow_up) ? q.follow_up.length : 0);
+      if (n > 0) {
+        items.push({ ...newItem(ev, "agent.queue"), payload: p });
+      }
       break;
     }
     case "user.queued": {
@@ -317,8 +337,9 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
   // queue display: their position in the event stream would otherwise strand
   // them above everything streamed after they were queued.
   let pinned = items;
-  if (items.some((i) => i.kind === "user.queued")) {
-    pinned = items.filter((i) => i.kind !== "user.queued").concat(items.filter((i) => i.kind === "user.queued"));
+  const chip = (i: TranscriptItem) => i.kind === "user.queued" || i.kind === "agent.queue";
+  if (items.some(chip)) {
+    pinned = items.filter((i) => !chip(i)).concat(items.filter(chip));
   }
   return { items: pinned, busy, gap };
 }

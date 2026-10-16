@@ -126,7 +126,7 @@ test("disabled lifecycle refuses to restart", () => {
   expect(status.resolve()).toBe("disabled");
 });
 
-test("queued follow-ups sync as user.queued; idle and hub input do not", () => {
+test("pi's queue_update is the queue authority: digest stamps, null=empty, dedupe", () => {
   const status = new StatusStore(0);
   const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0 });
   const handlers = new Map<string, (e: any, c: any) => unknown>();
@@ -144,15 +144,31 @@ test("queued follow-ups sync as user.queued; idle and hub input do not", () => {
   } as unknown as ExtensionAPIT;
   lc.onSessionStart(pi, fakeCtx("sess_q"));
   registerEventHandlers(pi, lc);
-  const fire = (e: any) => (handlers.get("input") as any)(e, fakeCtx("sess_q"));
+  const queues = () => lc.outbox.snapshot().events.filter((e) => e.kind === "agent.queue");
 
-  fire({ type: "input", text: "and then refactor", source: "interactive", streamingBehavior: "followUp" });
-  fire({ type: "input", text: "steer left", source: "interactive", streamingBehavior: "steer" });
-  fire({ type: "input", text: "idle direct", source: "interactive" }); // delivered now: message events cover it
-  fire({ type: "input", text: "from hub", source: "extension", streamingBehavior: "followUp" }); // hub echo
-  fire({ type: "input", text: "and then refactor", source: "interactive", streamingBehavior: "followUp" }); // compaction re-inject
+  const fire = (e: any) => (handlers.get("queue_update") as any)(e, fakeCtx("sess_q"));
+  fire({ steering: [], followUp: [] }); // nothing queued at boot: silence
+  expect(queues().length).toBe(0);
 
-  const queued = lc.outbox.snapshot().events.filter((e) => e.kind === "user.queued");
-  expect(queued.map((e) => e.payload?.mode)).toEqual(["followUp", "steer"]);
-  expect(queued[0]?.payload?.text).toBe("and then refactor");
+  fire({ steering: [], followUp: ["and then refactor"] });
+  expect(queues().length).toBe(1);
+  expect(queues()[0].payload?.follow_up).toEqual(["and then refactor"]);
+  expect(typeof queues()[0].payload?.digest).toBe("string");
+
+  fire({ steering: [], followUp: ["and then refactor"] }); // unchanged: deduped
+  expect(queues().length).toBe(1);
+
+  fire({ steering: ["steer left"], followUp: ["and then refactor"] }); // someone edited
+  expect(queues().length).toBe(2);
+
+  fire({ steering: [], followUp: [] }); // consumed: the hash of nothing is null
+  expect(queues()[queues().length - 1].payload?.digest).toBeNull();
+
+  lc.repostQueue(); // reconnect: forced re-stamp heals hub restarts
+  expect(queues().length).toBe(3);
+
+  (handlers.get("compaction_start") as any)({ reason: "threshold" }, fakeCtx("sess_q"));
+  const compacting = lc.outbox.snapshot().events.filter((e) => e.kind === "session.compacting");
+  expect(compacting.length).toBe(1);
+  expect(compacting[0].payload?.reason).toBe("threshold");
 });

@@ -347,24 +347,32 @@ pub async fn ingest_event(
     // appending them wrote tens of thousands of dead rows per subagent run.
     let mut inserted = false;
     let mut coalesced = false;
-    if kind == "tool.update" {
-        if let Some(tc) = &tool_call_id {
-            let r = sqlx::query(
-                "UPDATE session_events SET sequence = ?1, payload = ?2, created_at = ?3
-                  WHERE session_id = ?4 AND runtime_id = ?5 AND kind = 'tool.update' AND tool_call_id = ?6",
-            )
-            .bind(frame.seq)
-            .bind(payload.to_string())
-            .bind(now_ts())
-            .bind(&session_id)
-            .bind(runtime_id)
-            .bind(tc)
-            .execute(pool)
-            .await?;
-            if r.rows_affected() > 0 {
-                inserted = true;
-                coalesced = true;
-            }
+    // key: Some(Some(tool_call)) rewrites per tool call; Some(None) rewrites
+    // one row per (session, runtime) - that is agent.queue's key.
+    let state_key: Option<Option<&str>> = match kind.as_str() {
+        "tool.update" => tool_call_id.as_deref().map(Some),
+        "agent.queue" => Some(None),
+        _ => None,
+    };
+    if let Some(key) = state_key {
+        let r = sqlx::query(
+            "UPDATE session_events SET sequence = ?1, payload = ?2, created_at = ?3
+              WHERE session_id = ?4 AND runtime_id = ?5 AND kind = ?6
+                AND ((?7 IS NOT NULL AND tool_call_id = ?7)
+                  OR (?7 IS NULL AND tool_call_id IS NULL))",
+        )
+        .bind(frame.seq)
+        .bind(payload.to_string())
+        .bind(now_ts())
+        .bind(&session_id)
+        .bind(runtime_id)
+        .bind(&kind)
+        .bind(key)
+        .execute(pool)
+        .await?;
+        if r.rows_affected() > 0 {
+            inserted = true;
+            coalesced = true;
         }
     }
     if !coalesced {
@@ -897,24 +905,32 @@ pub async fn ingest_event_chain(
     // thousands of dead rows per subagent run.
     let mut inserted = false;
     let mut coalesced = false;
-    if kind == "tool.update" {
-        if let Some(tc) = &tool_call_id {
-            let r = sqlx::query(
-                "UPDATE session_events SET sequence = ?1, payload = ?2, created_at = ?3
-                  WHERE session_id = ?4 AND runtime_id = ?5 AND kind = 'tool.update' AND tool_call_id = ?6",
-            )
-            .bind(frame.seq)
-            .bind(payload.to_string())
-            .bind(now_ts())
-            .bind(&session_id)
-            .bind(runtime_id)
-            .bind(tc)
-            .execute(pool)
-            .await?;
-            if r.rows_affected() > 0 {
-                inserted = true;
-                coalesced = true;
-            }
+    // key: Some(Some(tool_call)) rewrites per tool call; Some(None) rewrites
+    // one row per (session, runtime) - that is agent.queue's key.
+    let state_key: Option<Option<&str>> = match kind.as_str() {
+        "tool.update" => tool_call_id.as_deref().map(Some),
+        "agent.queue" => Some(None),
+        _ => None,
+    };
+    if let Some(key) = state_key {
+        let r = sqlx::query(
+            "UPDATE session_events SET sequence = ?1, payload = ?2, created_at = ?3
+              WHERE session_id = ?4 AND runtime_id = ?5 AND kind = ?6
+                AND ((?7 IS NOT NULL AND tool_call_id = ?7)
+                  OR (?7 IS NULL AND tool_call_id IS NULL))",
+        )
+        .bind(frame.seq)
+        .bind(payload.to_string())
+        .bind(now_ts())
+        .bind(&session_id)
+        .bind(runtime_id)
+        .bind(&kind)
+        .bind(key)
+        .execute(pool)
+        .await?;
+        if r.rows_affected() > 0 {
+            inserted = true;
+            coalesced = true;
         }
     }
     if !coalesced {
@@ -1091,6 +1107,37 @@ mod snapshot_tests {
             .unwrap();
         assert_eq!(archived, 0, "agent activity must re-pop an erased session");
         assert_eq!(canonical_texts(&st).await, ["first".to_string(), "second".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn agent_queue_snapshots_coalesce_to_one_row() {
+        let st = state().await;
+        for (seq, event) in [
+            (
+                20i64,
+                json!({"kind": "agent.queue", "class": "intermediate", "digest": "a", "steering": [], "follow_up": ["one"]}),
+            ),
+            (
+                21,
+                json!({"kind": "agent.queue", "class": "intermediate", "digest": "b", "steering": ["steer"], "follow_up": ["one", "two"]}),
+            ),
+            (
+                22,
+                json!({"kind": "agent.queue", "class": "intermediate", "digest": null, "steering": [], "follow_up": []}),
+            ),
+        ] {
+            ingest_event(&st, "inst_a", 1, "rt_a", &ev("rt_a", seq, event))
+                .await
+                .unwrap();
+        }
+        let (rows, last_payload): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(payload) FROM session_events WHERE kind = 'agent.queue'",
+        )
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1, "queue is latest-wins state, not history");
+        assert!(last_payload.contains("\"digest\":null"), "final stamp applied: {last_payload}");
     }
 
     #[tokio::test]

@@ -153,11 +153,17 @@ export default function Conversation({
       ),
     [transcript],
   );
+  /* pi's queue_update stamp is the authority once live for this session:
+     dispatched prompts show as queue items or as pi working, so only the
+     hub-side backlog (not yet delivered) still deserves an echo */
+  const agentQueueLive = transcript.items.some((i) => i.kind === "agent.queue");
   const queued = commands
     .filter(
       (c) =>
         c.kind === "prompt" &&
-        ["pending", "dispatched", "acknowledged", "executing"].includes(c.status) &&
+        (agentQueueLive
+          ? ["pending", "dispatched"].includes(c.status)
+          : ["pending", "dispatched", "acknowledged", "executing"].includes(c.status)) &&
         !userBubbles.has(normText(typeof c.payload?.text === "string" ? c.payload.text : "")),
     )
     .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
@@ -239,12 +245,14 @@ export default function Conversation({
         {transcript.items
           .filter(
             (i) =>
-              /* pi-reported queue chip for a hub command: QueuedEcho already
+              /* with pi's queue authority live, legacy user.queued chips are
+                 redundant at best; without a command match QueuedEcho already
                  shows that one (same command, same text) */
               !(
                 i.kind === "user.queued" &&
-                i.payload?.command_id &&
-                commands.some((c) => c.id === i.payload?.command_id)
+                (agentQueueLive ||
+                  (i.payload?.command_id &&
+                    commands.some((c) => c.id === i.payload?.command_id)))
               ),
           )
           .map((item) => (
@@ -333,16 +341,35 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
     case "user.queued": {
       const t = typeof item.payload?.text === "string" ? (item.payload.text as string) : "";
       const mode = item.payload?.mode === "steer" ? "steering pi" : "follow-up queued in pi";
+      return <QueueChip label={`${mode} · typed in pi`} text={t} ts={fmtTime(item.ts)} />;
+    }
+    case "agent.queue": {
+      /* pi's authoritative snapshot: newest stamp replaced the old one, so
+         this always shows pi's actual queue and nothing else */
+      const st = Array.isArray(item.payload?.steering) ? (item.payload.steering as string[]) : [];
+      const fu = Array.isArray(item.payload?.follow_up) ? (item.payload.follow_up as string[]) : [];
       return (
-        <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
-          <span className="meta inline-flex items-center gap-1.5 text-indigo-500 dark:text-indigo-400">
-            <Icon kind="hourglass" className="size-3" />
-            {mode} · typed in pi · {fmtTime(item.ts)}
-          </span>
-          <p className="msg mt-0.5 line-clamp-3 text-zinc-600 dark:text-zinc-400">{t}</p>
+        <div className="flex flex-col gap-1">
+          {st.map((t, i) => (
+            <QueueChip key={`s${i}`} label={`steering pi · #${i + 1}`} text={String(t)} />
+          ))}
+          {fu.map((t, i) => (
+            <QueueChip key={`f${i}`} label={`follow-up queued in pi · #${i + 1}`} text={String(t)} />
+          ))}
         </div>
       );
     }
+    case "session.compacting":
+      return (
+        <div className="my-1 flex items-center gap-2" title={typeof item.payload?.reason === "string" ? `compaction started: ${item.payload.reason}` : "compaction started"}>
+          <div className="h-px flex-1 bg-violet-500/30" />
+          <span className="meta inline-flex items-center gap-1.5 text-violet-600 dark:text-violet-400">
+            <Icon kind="spinner" className="size-3 animate-spin" />
+            compacting{typeof item.payload?.reason === "string" ? ` · ${item.payload.reason}` : ""}
+          </span>
+          <div className="h-px flex-1 bg-violet-500/30" />
+        </div>
+      );
     case "error":
       return (
         <div className="mono rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400">
@@ -374,6 +401,19 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
     default:
       return null;
   }
+}
+
+function QueueChip({ label, text, ts }: { label: string; text: string; ts?: string }) {
+  return (
+    <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
+      <span className="meta inline-flex items-center gap-1.5 text-indigo-500 dark:text-indigo-400">
+        <Icon kind="hourglass" className="size-3" />
+        {label}
+        {ts ? ` · ${ts}` : ""}
+      </span>
+      <p className="msg mt-0.5 line-clamp-3 text-zinc-600 dark:text-zinc-400">{text}</p>
+    </div>
+  );
 }
 
 function MessageItem({ item }: { item: TranscriptItem }) {

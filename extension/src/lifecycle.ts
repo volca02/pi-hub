@@ -16,6 +16,7 @@
  *    and clears the footer. Cleanup is idempotent.
  */
 
+import { createHash } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import { loadConfig, type LoadedConfig } from "./config.ts";
 import { ConnectionWorker, type TickHandle, type WebSocketFactory } from "./connection.ts";
@@ -84,6 +85,14 @@ export class Lifecycle {
   private session: PlainSession | null = null;
   private sessionManagerRef: { getBranch: (fromId?: string) => SessionEntryT[] } | null = null;
   private busy = false;
+  /* pi's queue is the authority: publishQueue() stamps full snapshots keyed by
+   * a digest of the items ("no follow-up" is digest null). pi emits
+   * queue_update on every change - add, consume, edit, clear - so any edit
+   * anywhere changes the digest and the hub just applies the new snapshot. */
+  private lastWorkerState = "";
+  private queueDigest: string | null = null;
+  private queueSteering: string[] = [];
+  private queueFollow: string[] = [];
   private model: string | undefined;
   private thinkingLevel: string | undefined;
   private pi: ExtensionAPIT | null = null;
@@ -172,11 +181,30 @@ export class Lifecycle {
   }
 
   /**
-   * A hub prompt pi has queued internally (busy): tell the UI it is a
-   * follow-up, keyed to the command so the echo can name the mode.
+   * Stamp pi's authoritative queue snapshot (from pi's queue_update events).
+   * Deduped on the digest: only real state changes hit the wire; a reconnect
+   * forces one re-stamp so a web reload or hub restart self-heals.
    */
-  announceQueued(commandId: string, text: string, mode: string): void {
-    this.enqueue("user.queued", { text, mode, command_id: commandId, api: 1 });
+  publishQueue(steering: readonly string[], followUp: readonly string[]): void {
+    const st = steering.map(String);
+    const fu = followUp.map(String);
+    const digest =
+      st.length === 0 && fu.length === 0
+        ? null // no follow-up: the hash of "nothing queued" is null
+        : createHash("sha256").update(JSON.stringify([st, fu])).digest("hex").slice(0, 16);
+    const same = digest === this.queueDigest &&
+      JSON.stringify([st, fu]) === JSON.stringify([this.queueSteering, this.queueFollow]);
+    if (same) return;
+    this.queueDigest = digest;
+    this.queueSteering = st;
+    this.queueFollow = fu;
+    this.enqueue("agent.queue", { digest, steering: st, follow_up: fu, api: 1 });
+  }
+
+  /** After a reconnect the hub may have missed stamps: resend the snapshot. */
+  repostQueue(): void {
+    this.queueDigest = null; // defeat the dedupe
+    this.publishQueue(this.queueSteering, this.queueFollow);
   }
 
   /** Refresh the plain session snapshot + render context from a live ctx. */
@@ -336,6 +364,10 @@ export class Lifecycle {
           this.lastError = "";
           this.publishPresence();
         }
+        if (s === "synced" && this.lastWorkerState !== "synced" && this.lastWorkerState !== "syncing") {
+          this.repostQueue(); // fresh connection edge: hub may have missed stamps
+        }
+        this.lastWorkerState = s;
       },
       onAuthFailure: () => {
         /* worker stopped itself; /hub-setup or /hub-reconnect restarts it */

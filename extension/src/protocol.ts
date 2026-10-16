@@ -109,7 +109,9 @@ export type EventKind =
   | "history.snapshot"
   | "history.gap"
   | "session.compact"
-  | "user.queued";
+  | "user.queued"
+  | "agent.queue"
+  | "session.compacting";
 
 /** Class of each event kind, per the contract. */
 export function classOf(kind: EventKind): EventClass {
@@ -124,6 +126,10 @@ export function classOf(kind: EventKind): EventClass {
       return "canonical";
     case "user.queued":
       // transient queue state, not content: live to browsers, never history
+    case "agent.queue":
+      // authoritative queue snapshot (pi queue_update stamps): latest wins
+    case "session.compacting":
+      // live in-progress marker; session.compact is its durable replacement
     case "message.start":
     case "message.delta":
     case "tool.update":
