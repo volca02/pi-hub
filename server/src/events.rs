@@ -412,6 +412,23 @@ pub async fn ingest_event(
                 }
             }
         }
+        if kind == "user.queued" {
+            // pi now knows about this prompt: record how (follow-up vs steer)
+            // so the web echo names the mode. command_id when it came from a
+            // hub Send; text-join for pi-console input mirroring one.
+            let mode = payload
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("followUp");
+            match payload.get("command_id").and_then(|v| v.as_str()) {
+                Some(cid) => crate::dispatch::stamp_command_mode(st, cid, mode).await,
+                None => {
+                    if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                        crate::dispatch::stamp_command_mode_by_text(st, &session_id, t, mode).await;
+                    }
+                }
+            }
+        }
         // Session-summary re-derivation is expensive (~6 queries). Transient
         // deltas do not change it; the `session.event` frame alone updates the
         // conversation view.

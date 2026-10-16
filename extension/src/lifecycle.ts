@@ -171,6 +171,14 @@ export class Lifecycle {
     pendingRemotePromptCmd = commandId;
   }
 
+  /**
+   * A hub prompt pi has queued internally (busy): tell the UI it is a
+   * follow-up, keyed to the command so the echo can name the mode.
+   */
+  announceQueued(commandId: string, text: string, mode: string): void {
+    this.enqueue("user.queued", { text, mode, command_id: commandId, api: 1 });
+  }
+
   /** Refresh the plain session snapshot + render context from a live ctx. */
   captureContext(ctx: ExtensionContextT): void {
     this.currentCtx = ctx;

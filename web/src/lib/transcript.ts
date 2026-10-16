@@ -280,10 +280,11 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       break;
     }
     case "user.queued": {
-      // Not rendered: these rows (old extensions) echo hub-queued prompts from
-      // the moment they were taken. The live UI shows pending prompts from the
-      // command itself (QueuedEcho, with cancel) and the real user bubble
-      // replaces it on consumption — stale rows only cause déjà vu.
+      // render only fresh reports (api:1 = current extension, transient);
+      // legacy canonical rows from old extensions stay dead forever
+      if ((p as { api?: unknown }).api === 1) {
+        items.push({ ...newItem(ev, "user.queued"), payload: p });
+      }
       break;
     }
     case "history.snapshot": {

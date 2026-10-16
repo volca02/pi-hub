@@ -4,7 +4,7 @@ import { buildTranscript, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
 import type { Command, EventRow, SessionSummary } from "../types";
-import { Badge, Button, Collapsible, CopyButton, Spinner, cx } from "./ui";
+import { Badge, Button, Collapsible, CopyButton, Icon, Spinner, cx } from "./ui";
 import { fmtTime, relTime, sessionLabel } from "../lib/util";
 import { highlight, looksLikeDiff } from "../lib/hl";
 import { presentTool } from "../lib/toolformat";
@@ -235,9 +235,20 @@ export default function Conversation({
           <p className="meta">No events recorded for this session yet.</p>
         ) : null}
 
-        {transcript.items.map((item) => (
-          <Item key={item.key} item={item} />
-        ))}
+        {transcript.items
+          .filter(
+            (i) =>
+              /* pi-reported queue chip for a hub command: QueuedEcho already
+                 shows that one (same command, same text) */
+              !(
+                i.kind === "user.queued" &&
+                i.payload?.command_id &&
+                commands.some((c) => c.id === i.payload?.command_id)
+              ),
+          )
+          .map((item) => (
+            <Item key={item.key} item={item} />
+          ))}
 
         {queued.map((c) => (
           <QueuedEcho
@@ -269,11 +280,22 @@ export default function Conversation({
 function QueuedEcho({ cmd, onCancel }: { cmd: Command; onCancel: () => void }) {
   const text = typeof cmd.payload?.text === "string" ? (cmd.payload.text as string) : "";
   const sending = cmd.status !== "pending";
+  /* pi reports the real delivery mode once it has the message */
+  const mode = typeof cmd.payload?._mode === "string" ? cmd.payload._mode : "";
+  const label =
+    mode === "steer"
+      ? "steering pi"
+      : mode === "followUp"
+        ? "follow-up queued in pi"
+        : sending
+          ? `sent to pi · ${cmd.status === "executing" ? "running" : "waiting for turn"}`
+          : `queued${typeof cmd.position === "number" ? ` · #${cmd.position}` : ""}`;
   return (
     <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
       <div className="flex items-center gap-2">
-        <span className="meta text-indigo-500 dark:text-indigo-400">
-          {sending ? "⏳ sending to pi…" : `⏳ queued${typeof cmd.position === "number" ? ` · #${cmd.position}` : ""}`}
+        <span className="meta inline-flex items-center gap-1.5 text-indigo-500 dark:text-indigo-400">
+          <Icon kind="hourglass" className="size-3" />
+          {label}
         </span>
         {!sending ? (
           <Button size="sm" variant="ghost" className="ml-auto" onClick={onCancel}>
@@ -309,11 +331,12 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
       );
     case "user.queued": {
       const t = typeof item.payload?.text === "string" ? (item.payload.text as string) : "";
-      const mode = item.payload?.mode === "steer" ? "steer pending" : "queued";
+      const mode = item.payload?.mode === "steer" ? "steering pi" : "follow-up queued in pi";
       return (
         <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
-          <span className="meta text-indigo-500 dark:text-indigo-400">
-            ⏳ {mode} · waiting for pi · {fmtTime(item.ts)}
+          <span className="meta inline-flex items-center gap-1.5 text-indigo-500 dark:text-indigo-400">
+            <Icon kind="hourglass" className="size-3" />
+            {mode} · typed in pi · {fmtTime(item.ts)}
           </span>
           <p className="msg mt-0.5 line-clamp-3 text-zinc-600 dark:text-zinc-400">{t}</p>
         </div>
@@ -368,8 +391,14 @@ function MessageItem({ item }: { item: TranscriptItem }) {
       )}
     >
       <header className="mb-1 flex flex-wrap items-center gap-1.5">
-        <span className={cx("text-[11px] font-semibold", isUser ? "text-indigo-600 dark:text-indigo-400" : "text-zinc-600 dark:text-zinc-300")}>
-          {isUser ? "you" : "pi"}
+        <span
+          className={cx(
+            "inline-flex items-center",
+            isUser ? "text-indigo-600 dark:text-indigo-400" : "text-zinc-600 dark:text-zinc-300",
+          )}
+          title={isUser ? "you" : "Pi"}
+        >
+          <Icon kind={isUser ? "user" : "pi"} className="size-4" />
         </span>
         {item.model ? <Badge tone="zinc">{item.model}</Badge> : null}
         {item.source ? <Badge tone="sky">{item.source}</Badge> : null}
@@ -386,7 +415,12 @@ function MessageItem({ item }: { item: TranscriptItem }) {
       {thinking.length > 0 ? (
         <Collapsible
           className="mb-1.5"
-          summary={<span className="meta">thinking ({thinking.reduce((n, b) => n + b.text.length, 0)} chars)</span>}
+          summary={
+            <span className="meta inline-flex items-center gap-1">
+              <Icon kind="brain" className="size-3 opacity-70" />
+              thinking ({thinking.reduce((n, b) => n + b.text.length, 0)} chars)
+            </span>
+          }
         >
           {thinking.map((b, i) => (
             <pre key={i} className="mono max-h-80 overflow-auto whitespace-pre-wrap text-[12px] text-zinc-500 dark:text-zinc-400">
@@ -431,6 +465,7 @@ function ToolItem({ item }: { item: TranscriptItem }) {
         defaultOpen={false}
         summary={
           <span className="flex min-w-0 items-center gap-1.5">
+            <Icon kind="wrench" className="size-3 opacity-60" />
             <span
               className="mono truncate text-[11px] font-semibold text-sky-800 dark:text-sky-300"
               title={pres.title}

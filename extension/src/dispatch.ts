@@ -96,6 +96,8 @@ export interface ExecutorDeps {
     markRemotePrompt: (commandId: string) => void;
     isBusy: () => boolean;
     runtimeId: string;
+    /** report a hub prompt pi has queued (follow-up/steer) to the UI */
+    announceQueued?: (commandId: string, text: string, mode: string) => void;
   };
   sendStatus: (commandId: string, status: CommandStatusValue, error: string | null) => void;
 }
@@ -154,6 +156,15 @@ export class CommandExecutor {
     const deliverAs = this.deps.lifecycle.isBusy() ? "followUp" : undefined;
     this.deps.lifecycle.markRemotePrompt(frame.command_id);
     pi.sendUserMessage(text, deliverAs ? { deliverAs } : undefined);
+    if (deliverAs) {
+      // pi knows about it now: tell the UI it is a queued follow-up, tied to
+      // this command so the echo says exactly that.
+      try {
+        this.deps.lifecycle.announceQueued?.(frame.command_id, text, deliverAs);
+      } catch {
+        /* echo only */
+      }
+    }
     // Accepted and queued/steered. The message.end echo tagged with this
     // command_id is the durable completion proof for the server.
     this.noteEcho(frame.command_id);
@@ -213,6 +224,7 @@ export function makeCommandExecutor(deps: {
     markRemotePrompt: (commandId: string) => void;
     isBusy: () => boolean;
     runtimeId: string;
+    announceQueued?: (commandId: string, text: string, mode: string) => void;
   };
   sendStatus: (commandId: string, status: CommandStatusValue, error: string | null) => void;
 }): CommandExecutor {

@@ -121,8 +121,9 @@ export function classOf(kind: EventKind): EventClass {
     case "history.snapshot":
     case "history.gap":
     case "session.compact":
-    case "user.queued":
       return "canonical";
+    case "user.queued":
+      // transient queue state, not content: live to browsers, never history
     case "message.start":
     case "message.delta":
     case "tool.update":

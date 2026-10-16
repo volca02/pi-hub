@@ -235,7 +235,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
           if (now - t > 60_000) reportedInput.delete(k);
         }
       }
-      lc.enqueue("user.queued", { text, mode: e.streamingBehavior });
+      lc.enqueue("user.queued", { text, mode: e.streamingBehavior, api: 1 });
     }),
   );
 
