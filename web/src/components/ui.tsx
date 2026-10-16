@@ -1,0 +1,330 @@
+import {
+  useEffect,
+  useRef,
+  type ButtonHTMLAttributes,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type TextareaHTMLAttributes,
+} from "react";
+
+/* ------------------------------- helpers -------------------------------- */
+
+export function cx(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(" ");
+}
+
+/* -------------------------------- Spinner ------------------------------- */
+
+export function Spinner({ className }: { className?: string }) {
+  return (
+    <span
+      role="status"
+      aria-label="Loading"
+      className={cx(
+        "inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-zinc-400 border-t-transparent align-[-2px] dark:border-zinc-500 dark:border-t-transparent",
+        className,
+      )}
+    />
+  );
+}
+
+/* -------------------------------- Button -------------------------------- */
+
+type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
+  variant?: "primary" | "ghost" | "danger" | "outline";
+  size?: "sm" | "md";
+  tooltip?: string;
+};
+
+export function Button({
+  variant = "outline",
+  size = "md",
+  tooltip,
+  className,
+  disabled,
+  ...rest
+}: ButtonProps) {
+  const base =
+    "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium transition-colors " +
+    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 " +
+    "disabled:cursor-not-allowed disabled:opacity-40";
+  const sizes = size === "sm" ? "h-7 px-2 text-xs" : "h-9 px-3 text-sm";
+  const variants: Record<string, string> = {
+    primary: "bg-indigo-600 text-white hover:bg-indigo-500 disabled:hover:bg-indigo-600",
+    danger: "bg-red-600/90 text-white hover:bg-red-500",
+    outline:
+      "border border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800",
+    ghost: "text-zinc-600 hover:bg-zinc-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800",
+  };
+  const btn = (
+    <button
+      type="button"
+      disabled={disabled}
+      className={cx(base, sizes, variants[variant], className)}
+      {...rest}
+    />
+  );
+  if (tooltip && disabled) {
+    return (
+      <span title={tooltip} className="inline-flex">
+        {btn}
+      </span>
+    );
+  }
+  return tooltip ? <span title={tooltip}>{btn}</span> : btn;
+}
+
+/* --------------------------------- Input -------------------------------- */
+
+type InputProps = InputHTMLAttributes<HTMLInputElement> & { label?: string };
+
+export function Input({ label, className, id, ...rest }: InputProps) {
+  const gid = id ?? (label ? `f-${label.replace(/\W+/g, "-").toLowerCase()}` : undefined);
+  const input = (
+    <input
+      id={gid}
+      className={cx(
+        "h-9 w-full rounded-md border border-zinc-300 bg-white px-2.5 text-sm text-zinc-900 outline-none",
+        "placeholder:text-zinc-400 focus:border-indigo-500",
+        "dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500",
+        className,
+      )}
+      {...rest}
+    />
+  );
+  return label ? (
+    <label className="block space-y-1" htmlFor={gid}>
+      <span className="meta">{label}</span>
+      {input}
+    </label>
+  ) : (
+    input
+  );
+}
+
+export function Textarea({
+  className,
+  ...rest
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & { ref?: React.Ref<HTMLTextAreaElement> }) {
+  return (
+    <textarea
+      className={cx(
+        "w-full resize-y rounded-md border border-zinc-300 bg-white p-2.5 text-sm text-zinc-900 outline-none",
+        "placeholder:text-zinc-400 focus:border-indigo-500",
+        "dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500",
+        className,
+      )}
+      {...rest}
+    />
+  );
+}
+
+/* --------------------------------- Badge -------------------------------- */
+
+export function Badge({
+  tone = "zinc",
+  className,
+  children,
+}: {
+  tone?: "zinc" | "green" | "amber" | "red" | "indigo" | "sky";
+  className?: string;
+  children: ReactNode;
+}) {
+  const tones: Record<string, string> = {
+    zinc: "bg-zinc-200/70 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
+    green: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+    amber: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+    red: "bg-red-500/15 text-red-700 dark:text-red-400",
+    indigo: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-400",
+    sky: "bg-sky-500/15 text-sky-700 dark:text-sky-400",
+  };
+  return (
+    <span
+      className={cx(
+        "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap",
+        tones[tone],
+        className,
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function Dot({ live, className }: { live: boolean; className?: string }) {
+  return (
+    <span
+      className={cx(
+        "inline-block h-2 w-2 shrink-0 rounded-full",
+        live ? "bg-emerald-500" : "bg-zinc-400 dark:bg-zinc-600",
+        className,
+      )}
+      title={live ? "connected" : "disconnected"}
+    />
+  );
+}
+
+/* --------------------------------- Tabs --------------------------------- */
+
+export interface TabItem {
+  id: string;
+  label: ReactNode;
+}
+
+export function Tabs({
+  items,
+  value,
+  onChange,
+  className,
+}: {
+  items: TabItem[];
+  value: string;
+  onChange: (id: string) => void;
+  className?: string;
+}) {
+  return (
+    <div
+      role="tablist"
+      className={cx("flex gap-1 rounded-md bg-zinc-200/60 p-0.5 dark:bg-zinc-800/70", className)}
+    >
+      {items.map((it) => (
+        <button
+          key={it.id}
+          role="tab"
+          aria-selected={value === it.id}
+          onClick={() => onChange(it.id)}
+          className={cx(
+            "rounded px-2.5 py-1 text-xs font-medium transition-colors",
+            value === it.id
+              ? "bg-white text-zinc-900 shadow-sm dark:bg-zinc-900 dark:text-zinc-100"
+              : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200",
+          )}
+        >
+          {it.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* --------------------------------- Dialog ------------------------------- */
+
+export function Dialog({
+  open,
+  onClose,
+  title,
+  children,
+  footer,
+  wide,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+  wide?: boolean;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    const t = window.setTimeout(() => {
+      ref.current?.querySelector<HTMLElement>("input,textarea,button")?.focus();
+    }, 0);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.clearTimeout(t);
+    };
+  }, [open, onClose]);
+
+  if (!open) return null;
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 pt-[10vh]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        className={cx(
+          "w-full rounded-lg border border-zinc-300 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900",
+          wide ? "max-w-2xl" : "max-w-md",
+        )}
+      >
+        <div className="flex items-center justify-between border-b border-zinc-200 px-4 py-2.5 dark:border-zinc-800">
+          <h2 className="text-sm font-semibold">{title}</h2>
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="rounded p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <span className="block h-4 w-4 text-center leading-4">×</span>
+          </button>
+        </div>
+        <div className="space-y-3 px-4 py-3">{children}</div>
+        {footer ? (
+          <div className="flex justify-end gap-2 border-t border-zinc-200 px-4 py-2.5 dark:border-zinc-800">
+            {footer}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------- Collapsible ----------------------------- */
+
+export function Collapsible({
+  summary,
+  children,
+  defaultOpen = false,
+  className,
+}: {
+  summary: ReactNode;
+  children: ReactNode;
+  defaultOpen?: boolean;
+  className?: string;
+}) {
+  return (
+    <details open={defaultOpen} className={cx("group", className)}>
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 select-none">
+        <span className="meta w-3 shrink-0 text-zinc-400 transition-transform group-open:rotate-90">
+          ▸
+        </span>
+        {summary}
+      </summary>
+      <div className="mt-1.5 pl-4">{children}</div>
+    </details>
+  );
+}
+
+/* --------------------------------- Copy --------------------------------- */
+
+export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          /* clipboard may be unavailable on http origins */
+        }
+      }}
+      tooltip="Copy to clipboard"
+    >
+      {label}
+    </Button>
+  );
+}

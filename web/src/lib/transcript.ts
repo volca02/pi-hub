@@ -1,0 +1,297 @@
+import type {
+  AgentStatePayload,
+  EventRow,
+  HistoryGapPayload,
+  HistorySnapshotPayload,
+  MessageDeltaPayload,
+  MessageEndPayload,
+  MessageStartPayload,
+  ToolEndPayload,
+  ToolStartPayload,
+  ToolUpdatePayload,
+} from "../types";
+
+export type Block = { type: "text"; text: string } | { type: "thinking"; text: string };
+
+export interface TranscriptItem {
+  key: string;
+  seq: number;
+  ts: string;
+  /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "error";
+  /* message */
+  messageId?: string;
+  role?: string;
+  blocks?: Block[];
+  finalized?: boolean;
+  usage?: { input?: number; output?: number; cost?: number };
+  source?: string | null;
+  commandId?: string | null;
+  model?: string | null;
+  /* tool */
+  toolCallId?: string;
+  name?: string;
+  args?: string;
+  updates?: string[];
+  output?: string;
+  isError?: boolean;
+  toolDone?: boolean;
+  /* gap / status */
+  gap?: { from: number; to: number };
+  busy?: boolean;
+  payload?: Record<string, unknown>;
+  events: EventRow[];
+}
+
+export interface Transcript {
+  items: TranscriptItem[];
+  busy: boolean | null;
+  gap: boolean;
+}
+
+const asObj = (p: unknown): Record<string, unknown> =>
+  p && typeof p === "object" ? (p as Record<string, unknown>) : {};
+
+function newItem(ev: EventRow, kind: TranscriptItem["kind"]): TranscriptItem {
+  return { key: `e${ev.id}`, seq: ev.sequence, ts: ev.created_at, kind, events: [ev] };
+}
+
+function pushBlock(item: TranscriptItem, block: string, text: string): void {
+  const blocks = (item.blocks ??= []);
+  const want: Block["type"] = block === "thinking" ? "thinking" : "text";
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    if (blocks[i].type !== want) continue;
+    const b = blocks[i];
+    if (b.type === want) {
+      b.text += text;
+      return;
+    }
+  }
+  blocks.push({ type: want, text });
+}
+
+function msgEnd(ev: EventRow): TranscriptItem {
+  const p = asObj(ev.payload) as unknown as MessageEndPayload;
+  const item: TranscriptItem = {
+    ...newItem(ev, "message"),
+    messageId: p.message_id,
+    role: p.role ?? "assistant",
+    finalized: true,
+    blocks: [],
+    usage: p.usage,
+    source: p.source ?? null,
+    commandId: p.command_id ?? null,
+    model: p.model ?? null,
+  };
+  if (p.thinking) item.blocks!.push({ type: "thinking", text: p.thinking });
+  if (p.text) item.blocks!.push({ type: "text", text: p.text });
+  return item;
+}
+
+function toolEnd(ev: EventRow): TranscriptItem {
+  const p = asObj(ev.payload) as unknown as ToolEndPayload;
+  return {
+    ...newItem(ev, "tool"),
+    toolCallId: p.tool_call_id,
+    name: p.name ?? "tool",
+    output: p.output ?? "",
+    isError: !!p.is_error,
+    toolDone: true,
+    updates: [],
+  };
+}
+
+function findMessage(items: TranscriptItem[], id: string | undefined): TranscriptItem | undefined {
+  if (!id) return undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind === "message" && it.messageId === id) return it;
+  }
+  return undefined;
+}
+
+function findTool(items: TranscriptItem[], id: string | undefined): TranscriptItem | undefined {
+  if (!id) return undefined;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind === "tool" && it.toolCallId === id) return it;
+  }
+  return undefined;
+}
+
+/** Append one event row, returning a new transcript (immutable for React). */
+export function applyEvent(t: Transcript, ev: EventRow): Transcript {
+  const items = t.items.slice();
+  let busy = t.busy;
+  let gap = t.gap;
+  const p = asObj(ev.payload);
+
+  switch (ev.kind) {
+    case "message.start": {
+      const mp = p as unknown as MessageStartPayload;
+      if (findMessage(items, mp.message_id)) break; // duplicate start
+      const it: TranscriptItem = {
+        ...newItem(ev, "message"),
+        messageId: mp.message_id,
+        role: mp.role ?? "assistant",
+        blocks: [],
+        finalized: false,
+      };
+      items.push(it);
+      break;
+    }
+    case "message.delta": {
+      const dp = p as unknown as MessageDeltaPayload;
+      let it = findMessage(items, dp.message_id);
+      if (!it) {
+        it = {
+          ...newItem(ev, "message"),
+          messageId: dp.message_id,
+          role: "assistant",
+          blocks: [],
+          finalized: false,
+        };
+        items.push(it);
+      } else {
+        it = { ...it, events: it.events.concat(ev) };
+        items[items.indexOf(findMessage(items, dp.message_id)!)] = it;
+      }
+      if (!it.finalized && typeof dp.text === "string") pushBlock(it, dp.block ?? "text", dp.text);
+      break;
+    }
+    case "message.end": {
+      const prev = findMessage(items, (p as unknown as MessageEndPayload).message_id);
+      const it = msgEnd(ev);
+      if (prev) {
+        items[items.indexOf(prev)] = it;
+      } else {
+        items.push(it);
+      }
+      break;
+    }
+    case "tool.start": {
+      const tp = p as unknown as ToolStartPayload;
+      if (findTool(items, tp.tool_call_id)) break;
+      items.push({
+        ...newItem(ev, "tool"),
+        toolCallId: tp.tool_call_id,
+        name: tp.name ?? "tool",
+        args: tp.args ?? "",
+        updates: [],
+        toolDone: false,
+      });
+      break;
+    }
+    case "tool.update": {
+      const up = p as unknown as ToolUpdatePayload;
+      const prev = findTool(items, up.tool_call_id);
+      if (prev) {
+        items[items.indexOf(prev)] = {
+          ...prev,
+          events: prev.events.concat(ev),
+          updates: prev.updates!.concat(typeof up.text === "string" ? up.text : ""),
+        };
+      } else {
+        items.push({
+          ...newItem(ev, "tool"),
+          toolCallId: up.tool_call_id,
+          name: up.name ?? "tool",
+          updates: [typeof up.text === "string" ? up.text : ""],
+          toolDone: false,
+        });
+      }
+      break;
+    }
+    case "tool.end": {
+      const prev = findTool(items, (p as unknown as ToolEndPayload).tool_call_id);
+      const it = toolEnd(ev);
+      if (prev) {
+        it.updates = prev.updates;
+        it.args = prev.args;
+        items[items.indexOf(prev)] = it;
+      } else {
+        items.push(it);
+      }
+      break;
+    }
+    case "agent.state": {
+      const ap = p as unknown as AgentStatePayload;
+      busy = !!ap.busy;
+      items.push({ ...newItem(ev, "agent.state"), busy, payload: p });
+      break;
+    }
+    case "session.meta": {
+      items.push({ ...newItem(ev, "session.meta"), payload: p });
+      break;
+    }
+    case "history.snapshot": {
+      // Server re-synthesizes snapshots as message.end / tool.end rows, but a raw
+      // snapshot may reach the browser: replace the live transcript authoritatively.
+      return { items: snapshotItems(ev, items), busy, gap };
+    }
+    case "history.gap": {
+      const gp = p as unknown as HistoryGapPayload;
+      gap = true;
+      items.push({ ...newItem(ev, "history.gap"), gap: { from: gp.from, to: gp.to } });
+      break;
+    }
+    case "error": {
+      items.push({ ...newItem(ev, "error"), payload: p });
+      break;
+    }
+    default:
+      break; // unknown kind: ignore rather than break the transcript
+  }
+  return { items, busy, gap };
+}
+
+function snapshotItems(ev: EventRow, keep: TranscriptItem[]): TranscriptItem[] {
+  const snap = asObj(ev.payload) as unknown as HistorySnapshotPayload;
+  const out: TranscriptItem[] = keep.filter(
+    (i) => i.kind === "history.gap" || i.kind === "agent.state" || i.kind === "session.meta",
+  );
+  const msgs = Array.isArray(snap.messages) ? snap.messages : [];
+  let n = 0;
+  for (const m of msgs) {
+    const id = `e${ev.id}s${n++}`;
+    const base = { key: id, seq: ev.sequence, ts: ev.created_at, events: [ev] };
+    if (m.role === "tool") {
+      out.push({
+        ...base,
+        kind: "tool",
+        toolCallId: m.tool_call_id ?? id,
+        name: m.name ?? "tool",
+        output: m.text ?? "",
+        isError: !!m.is_error,
+        toolDone: true,
+        updates: [],
+      });
+    } else {
+      const blocks: Block[] = [];
+      if (m.thinking) blocks.push({ type: "thinking", text: m.thinking });
+      if (m.text) blocks.push({ type: "text", text: m.text });
+      out.push({
+        ...base,
+        kind: "message",
+        messageId: id,
+        role: m.role ?? "assistant",
+        blocks,
+        finalized: true,
+      });
+    }
+  }
+  return out;
+}
+
+export const emptyTranscript: Transcript = { items: [], busy: null, gap: false };
+
+export function buildTranscript(events: EventRow[]): Transcript {
+  return events.reduce(applyEvent, emptyTranscript);
+}
+
+export function transcriptText(item: TranscriptItem): string {
+  return (item.blocks ?? [])
+    .filter((b): b is Extract<Block, { type: "text" }> => b.type === "text")
+    .map((b) => b.text)
+    .join("");
+}

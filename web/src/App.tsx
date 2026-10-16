@@ -1,0 +1,180 @@
+import { useCallback, useContext, useEffect, useState } from "react";
+import { ApiError } from "./lib/api";
+import { HubCtx, type Hub } from "./lib/hub";
+import { useHubStore } from "./lib/hubstore";
+import { navigate, useHashRoute } from "./lib/router";
+import { applyTheme, currentTheme, toggleTheme, type Theme } from "./lib/util";
+import Login from "./components/Login";
+import Workspace from "./components/Workspace";
+import Tokens from "./components/Tokens";
+import Admin from "./components/Admin";
+import { Badge, Button, Dot, Spinner, cx } from "./components/ui";
+
+type Phase = "checking" | "anonymous" | "authed";
+
+export default function App() {
+  const [phase, setPhase] = useState<Phase>("checking");
+  const [firstRun, setFirstRun] = useState(false);
+  const [nonce, setNonce] = useState(0);
+  const route = useHashRoute();
+
+  useEffect(() => {
+    applyTheme(currentTheme());
+  }, []);
+
+  const onUnauthorized = useCallback(() => {
+    setPhase((p) => (p === "anonymous" ? p : "anonymous"));
+  }, []);
+
+  /* probe: 401 on /me → login; also detect a pristine server for bootstrap */
+  useEffect(() => {
+    if (phase !== "checking") return;
+    let alive = true;
+    const probe = async () => {
+      try {
+        const res = await fetch("/api/v1/me", { credentials: "include" });
+        if (!alive) return;
+        if (res.status === 401) {
+          const users = await fetch("/api/v1/users", { credentials: "include" });
+          if (!alive) return;
+          // A pristine server answers 401 for /me and has no usable /users list.
+          setFirstRun(users.status === 401 || users.status === 404);
+          setPhase("anonymous");
+        } else if (res.ok) {
+          setPhase("authed");
+        } else {
+          setPhase("anonymous");
+        }
+      } catch {
+        if (alive) setPhase("anonymous");
+      }
+    };
+    void probe();
+    return () => {
+      alive = false;
+    };
+  }, [phase, nonce]);
+
+  const store = useHubStore(onUnauthorized, phase === "authed");
+
+  const unauthorized = useCallback((e: unknown) => {
+    if (e instanceof ApiError && e.status === 401) setPhase("anonymous");
+  }, []);
+
+  /* Esc closes drawers/dialogs (dialogs handle their own Esc) */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") window.dispatchEvent(new CustomEvent("pi-hub:esc"));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  if (phase === "checking" || (phase === "authed" && !store)) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <p className="meta flex items-center gap-2">
+          <Spinner /> connecting to hub…
+        </p>
+      </div>
+    );
+  }
+
+  if (phase === "anonymous") {
+    return (
+      <Login
+        firstRun={firstRun}
+        onDone={() => {
+          setNonce((n) => n + 1);
+          setPhase("checking");
+        }}
+      />
+    );
+  }
+
+  if (!store) return null;
+
+  const hub: Hub = {
+    user: store.user,
+    refresh: () => void store.refresh().catch(unauthorized),
+    sessions: store.sessions,
+    installations: store.installations,
+    commands: store.commands,
+    wsConnected: store.wsConnected,
+    loadCommands: store.loadCommands,
+    logout: () => {
+      void store.logout().then(() => {
+        setPhase("anonymous");
+        navigate("/");
+      });
+    },
+  };
+
+  return (
+    <HubCtx.Provider value={hub}>
+      <Shell route={route} wsConnected={store.wsConnected} />
+    </HubCtx.Provider>
+  );
+}
+
+function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }) {
+  const hub = useContext(HubCtx);
+  const [theme, setTheme] = useState<Theme>(currentTheme());
+  const page = route[0] ?? "sessions";
+
+  const nav = (
+    <>
+      <NavItem to="/sessions" active={page === "sessions" || page === ""} label="Sessions" />
+      <NavItem to="/tokens" active={page === "tokens"} label="Tokens" />
+      {hub?.user.role === "admin" ? (
+        <NavItem to="/admin" active={page === "admin"} label="Admin" />
+      ) : null}
+    </>
+  );
+
+  return (
+    <div className="flex h-full flex-col">
+      <header className="flex shrink-0 items-center gap-2 border-b border-zinc-200 bg-white px-3 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+        <span className="mono text-sm font-semibold tracking-tight">Pi Hub</span>
+        <nav className="ml-2 flex items-center gap-1">{nav}</nav>
+        <div className="ml-auto flex items-center gap-2">
+          <Badge tone={wsConnected ? "green" : "amber"}>
+            <Dot live={wsConnected} /> {wsConnected ? "live" : "reconnecting"}
+          </Badge>
+          <span className="meta hidden sm:inline">{hub?.user.username}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setTheme(toggleTheme())}
+            tooltip="Toggle dark / light"
+          >
+            {theme === "dark" ? "☀" : "☾"}
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => hub?.logout()}>
+            Sign out
+          </Button>
+        </div>
+      </header>
+
+      {page === "tokens" ? <Tokens /> : null}
+      {page === "admin" ? <Admin /> : null}
+      {page !== "tokens" && page !== "admin" ? <Workspace route={route} /> : null}
+    </div>
+  );
+}
+
+function NavItem({ to, active, label }: { to: string; active: boolean; label: string }) {
+  return (
+    <a
+      href={`#${to}`}
+      className={cx(
+        "rounded px-2 py-1 text-[13px] font-medium",
+        active
+          ? "bg-zinc-200/80 text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100"
+          : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800/70 dark:hover:text-zinc-200",
+      )}
+    >
+      {label}
+    </a>
+  );
+}
