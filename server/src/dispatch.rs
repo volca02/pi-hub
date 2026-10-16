@@ -69,18 +69,52 @@ pub async fn set_runtime_tag(pool: &SqlitePool, command_id: &str, runtime_id: &s
     Ok(())
 }
 
-/// Commands occupying a runtime (interrupts are exempt: they travel out-of-band).
-pub async fn in_flight_count(pool: &SqlitePool, runtime_id: &str) -> Result<i64, sqlx::Error> {
-    let v: Option<i64> = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM commands
-          WHERE status IN ('dispatched','acknowledged','executing')
-            AND kind <> 'interrupt'
-            AND json_extract(payload, '$._rt') = ?1",
+/// Commands occupying a runtime is no longer a dispatch gate: prompts are
+/// injected as soon as the runtime is connected (pi queues follow-ups itself
+/// and shows them in its own UI). A hub-side single-slot gate deadlocked
+/// whenever a completion proof was lost (e.g. auto-compaction swallowing the
+/// tagged message.end) — every later prompt waited forever behind it.
+
+/// A consumed user message closes the prompt command that carried the same
+/// text. Chain mode never tags message.end with a command_id, so text
+/// equality is the reliable "pi took it" proof — and it works against old
+/// extensions too. Called from chain apply and from the live ingest path.
+pub async fn complete_prompt_by_text(st: &AppState, session_id: &str, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM commands WHERE session_id = ?1 AND kind = 'prompt'
+           AND status IN ('dispatched','acknowledged','executing')
+           AND TRIM(json_extract(payload, '$.text')) = ?2",
     )
-    .bind(runtime_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(v.unwrap_or(0))
+    .bind(session_id)
+    .bind(text)
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    for id in ids {
+        let affected = sqlx::query(
+            "UPDATE commands SET status = 'completed', completed_at = ?2 \
+             WHERE id = ?1 AND status IN ('dispatched','acknowledged','executing')",
+        )
+        .bind(&id)
+        .bind(now_ts())
+        .execute(&st.pool)
+        .await
+        .unwrap_or_default()
+        .rows_affected();
+        if affected > 0 {
+            st.agents
+                .in_flight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
+            tracing::info!(command_id = %id, "prompt completed by consumed message");
+            publish_command(st, &id).await;
+        }
+    }
 }
 
 pub fn send_to_runtime(st: &AppState, installation_id: &str, runtime_id: &str, msg: &serde_json::Value) -> bool {
@@ -152,16 +186,6 @@ pub async fn dispatch_session(st: &AppState, session_id: &str) {
                 continue;
             }
         }
-        if c.kind != "interrupt" {
-            match in_flight_count(pool, &runtime_id).await {
-                Ok(0) => {}
-                Ok(_) => return,
-                Err(e) => {
-                    tracing::warn!(error = %e, "in-flight query failed");
-                    return;
-                }
-            }
-        }
 
         let mut payload: serde_json::Value =
             serde_json::from_str(&c.payload).unwrap_or(serde_json::Value::Object(Default::default()));
@@ -199,7 +223,7 @@ pub async fn dispatch_session(st: &AppState, session_id: &str) {
         .await;
         match r {
             Ok(res) if res.rows_affected() == 1 => {
-                // `_rt` records the owning runtime for in-flight accounting.
+                // `_rt` records the owning runtime for disconnect bookkeeping.
                 let _ = set_runtime_tag(pool, &c.id, &runtime_id).await;
                 st.agents
                     .in_flight
@@ -208,9 +232,8 @@ pub async fn dispatch_session(st: &AppState, session_id: &str) {
                     .insert(c.id.clone(), runtime_id.clone());
                 tracing::info!(command_id = %c.id, kind = %c.kind, runtime_id, "command dispatched");
                 publish_command(st, &c.id).await;
-                if c.kind != "interrupt" {
-                    return; // one in-flight per runtime
-                }
+                // No in-flight slot: the loop keeps dispatching the rest of
+                // the queue; pi's own follow-up queue keeps their order.
             }
             Ok(_) => return,
             Err(e) => {
@@ -518,7 +541,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_waits_for_active_runtime_and_credits_in_flight() {
+    async fn dispatch_waits_for_active_runtime_and_flushes_the_queue() {
         let (st, ss, inst) = state().await;
         let a = insert_command(&st.pool, &ss, 1, &inst, "native-a", "prompt", "{}", None)
             .await
@@ -561,7 +584,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "dispatched");
-        // Single in-flight per runtime: the next prompt must stay queued.
+        // No hub-side queue: everything already pending went out immediately,
+        // and a prompt added afterwards dispatches on the next trigger too.
         let b = insert_command(&st.pool, &ss, 1, &inst, "native-a", "prompt", "{}", None)
             .await
             .unwrap();
@@ -571,11 +595,45 @@ mod tests {
             .fetch_one(&st.pool)
             .await
             .unwrap();
-        assert_eq!(status, "pending");
-        assert_eq!(in_flight_count(&st.pool, "rt_1").await.unwrap(), 1);
+        assert_eq!(status, "dispatched");
+        assert_eq!(st.agents.in_flight.lock().unwrap().len(), 2);
         let frame = rx.recv().await.expect("dispatched frame");
         assert_eq!(frame["command_id"], a);
         assert_eq!(frame["command"], "prompt");
         assert!(frame["payload"].get("_rt").is_none(), "internals stay server-side");
+        let frame2 = rx.recv().await.expect("second dispatched frame");
+        assert_eq!(frame2["command_id"], b);
+    }
+
+    #[tokio::test]
+    async fn consumed_user_message_completes_its_prompt_command() {
+        let (st, ss, inst) = state().await;
+        let a = insert_command(
+            &st.pool, &ss, 1, &inst, "native-a", "prompt", r#"{"text":"  hello world "}"#,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE commands SET status = 'executing' WHERE id = ?1")
+            .bind(&a)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        // Different text: must not complete.
+        complete_prompt_by_text(&st, &ss, "hello werld").await;
+        let status: String = sqlx::query_scalar("SELECT status FROM commands WHERE id = ?1")
+            .bind(&a)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "executing");
+        // Same text (trimmed): consumed -> completed.
+        complete_prompt_by_text(&st, &ss, "hello world\n").await;
+        let status: String = sqlx::query_scalar("SELECT status FROM commands WHERE id = ?1")
+            .bind(&a)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "completed");
     }
 }
