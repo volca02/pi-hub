@@ -109,7 +109,11 @@ export default function Sidebar({
       map.set(s.installation_id, list);
     }
     for (const list of map.values()) {
-      list.sort((a, b) => (a.last_event_at ?? "") < (b.last_event_at ?? "") ? 1 : -1);
+      // Stable order: active first, then by name. Sorting by recency made
+      // rows leap around on every streamed event, which is unusable when
+      // several sessions run at once. Name and active-state change rarely.
+      const label = (s: SessionSummary) => (s.name || s.native_id || s.id).toLowerCase();
+      list.sort((a, b) => Number(b.active) - Number(a.active) || label(a).localeCompare(label(b)));
     }
     return map;
   }, [sessions]);
@@ -177,7 +181,9 @@ export default function Sidebar({
             </header>
 
             {g.list.map((inst) => {
-              const runtimes = inst.runtimes ?? [];
+              // Connected runtimes only: historical runtime rows (rt_...) of
+              // dead processes are server bookkeeping, not something to show.
+              const runtimes = (inst.runtimes ?? []).filter((r) => r.connected);
               const sessionsFor = (byInstall.get(inst.id) ?? []).filter(match);
               return (
                 <div key={inst.id} className="mb-1">

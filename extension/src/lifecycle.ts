@@ -589,14 +589,28 @@ function randomHex(n: number): string {
 
 function hostname(): string {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    if (typeof process !== "undefined" && typeof (process as any).gethostname === "function") {
-      return (process as any).gethostname() || "unknown";
+    const req = (globalThis as { require?: (m: string) => any }).require;
+    if (req) {
+      const os = req("node:os");
+      const h = typeof os?.hostname === "function" ? String(os.hostname()) : "";
+      if (h) return h;
     }
-    return "unknown";
   } catch {
-    return "unknown";
+    /* fall through to env */
   }
+  try {
+    const bun = (globalThis as { Bun?: { hostname?: string } }).Bun;
+    if (bun?.hostname) return bun.hostname;
+  } catch {
+    /* fall through to env */
+  }
+  try {
+    const env = typeof process !== "undefined" ? process.env?.HOSTNAME : undefined;
+    if (env) return env;
+  } catch {
+    /* environment below us */
+  }
+  return "unknown";
 }
 
 /** Feature-detect a WebSocket implementation (Node >= 22 exposes globalThis.WebSocket). */
