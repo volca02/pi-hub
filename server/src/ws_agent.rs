@@ -139,6 +139,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
 
     // Active session from hello: upsert + attach.
     let mut active_native: Option<String> = None;
+    let mut active_session_stale = false;
     if let Some(as_) = &hello.active_session {
         if let Some(native) = as_.native_id.clone() {
             let m = SessionMetaIn {
@@ -166,6 +167,22 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
                     // Refresh the (installation, native) -> session cache: the
                     // hello upsert is authoritative for this runtime.
                     crate::events::remember_session(&st, &installation_id, &native, &sid);
+                    // The hub needs the authoritative snapshot whenever THIS
+                    // session has no transcript yet, or when its canonical
+                    // transcript was written by a different runtime: events an
+                    // old runtime lost with its outbox can never be replayed,
+                    // so only a full snapshot can heal the transcript.
+                    let (rows, foreign): (i64, i64) = sqlx::query_as(
+                        "SELECT COUNT(*), COALESCE(SUM(runtime_id <> ?2), 0) FROM session_events
+                          WHERE session_id = ?1 AND class = 'canonical'
+                            AND (kind LIKE 'message.%' OR kind LIKE 'tool.%')",
+                    )
+                    .bind(&sid)
+                    .bind(&runtime_id)
+                    .fetch_one(&st.pool)
+                    .await
+                    .unwrap_or((1, 1));
+                    active_session_stale = rows == 0 || foreign > 0;
                     crate::events::set_session_active(
                         &st.pool,
                         &installation_id,
@@ -197,6 +214,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
     .unwrap_or(0);
     let last_seq = stored;
     let needs_snapshot_val = crate::cursor::needs_snapshot(event_count, gap_from)
+        || active_session_stale
         || hello.last_seq.map(|l| l > last_seq).unwrap_or(false);
     let hello_ok = HelloOk {
         v: 1,
@@ -215,7 +233,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
         return;
     }
     if needs_snapshot {
-        let reason = if event_count == 0 { "cold" } else { "gap" };
+        let reason = if event_count == 0 || active_session_stale { "cold" } else { "gap" };
         let _ = send_frame(&otx, &snapshot_request(reason));
     }
     crate::http::broadcast_installation(&st, &installation_id).await;

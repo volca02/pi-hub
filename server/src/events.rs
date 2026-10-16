@@ -209,32 +209,10 @@ pub async fn ingest_event(
         }
     };
 
-    if kind == "history.snapshot" {
-        let cursor = current_ack(pool, runtime_id).await?;
-        if frame.seq > cursor + MAX_HOLE {
-            // A snapshot far ahead of the cursor normally means a desynchronized
-            // runtime; applying it would silently drop the events in between.
-            // It is still the sanctioned repair when the session has no stored
-            // rows (cold) or an explicit gap is open (loss acknowledged): in
-            // those cases refusing it would deadlock the runtime, because the
-            // stalled canonical at the buffer head blocks every later event.
-            let gap_open = runtime_row(pool, runtime_id).await?.and_then(|r| r.2).is_some();
-            let rows: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
-            )
-            .bind(&session_id)
-            .fetch_one(pool)
-            .await?;
-            if !gap_open && rows > 0 {
-                tracing::warn!(runtime_id, seq = frame.seq, cursor, "snapshot refused: too far ahead");
-                return Ok(cursor);
-            }
-        }
-        return apply_snapshot(st, installation_id, owner_user_id, runtime_id, &session_id, frame).await;
-    }
-
     // Contract payloads are flat on `event` (e.g. `{kind, message_id, role, text}`);
-    // tolerate a nested `payload` object as well.
+    // tolerate a nested `payload` object as well. Snapshots ride the same rule:
+    // the extension spreads `messages` onto `event`, so a nested-only read here
+    // once applied an *empty* snapshot and erased the whole transcript.
     let payload: Value = match frame.event.get("payload") {
         Some(p) if p.is_object() => {
             let mut m = p.as_object().cloned().unwrap_or_default();
@@ -255,6 +233,68 @@ pub async fn ingest_event(
             Value::Object(m)
         }
     };
+
+    if kind == "history.snapshot" {
+        let cursor = current_ack(pool, runtime_id).await?;
+        // Strict: a snapshot we cannot parse or that claims an empty history
+        // must never touch a stored transcript. A silent erase is worse than
+        // no sync - hold the cursor and let the server ask again.
+        let snap: HistorySnapshot = match serde_json::from_value(payload.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(runtime_id, error = %e, "malformed history.snapshot ignored");
+                return Ok(cursor);
+            }
+        };
+        let canonical_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_events
+              WHERE session_id = ?1 AND class = 'canonical'
+                AND (kind LIKE 'message.%' OR kind LIKE 'tool.%')",
+        )
+        .bind(&session_id)
+        .fetch_one(pool)
+        .await?;
+        if snap.messages.is_empty() && canonical_rows > 0 {
+            tracing::warn!(runtime_id, canonical_rows, "empty history.snapshot would erase transcript; ignored");
+            return Ok(cursor);
+        }
+        if frame.seq > cursor + MAX_HOLE && canonical_rows > 0 {
+            // Far-ahead snapshots normally mean a desynchronized runtime;
+            // applying them would silently drop the events in between. Allowed
+            // when an explicit gap is open (loss acknowledged: the snapshot is
+            // the sanctioned repair - refusing it deadlocks the runtime, since
+            // the stalled canonical at the buffer head blocks every later one).
+            let gap_open = runtime_row(pool, runtime_id).await?.and_then(|r| r.2).is_some();
+            if !gap_open {
+                tracing::warn!(runtime_id, seq = frame.seq, cursor, "snapshot refused: too far ahead");
+                return Ok(cursor);
+            }
+        }
+        let ack = apply_snapshot(
+            st,
+            installation_id,
+            owner_user_id,
+            runtime_id,
+            &session_id,
+            frame.seq,
+            snap,
+        )
+        .await?;
+        // Browsers hold the replaced fragments: fan out the authoritative
+        // snapshot itself so their transcripts rebuild from it in place.
+        fanout_event(
+            st,
+            &session_id,
+            runtime_id,
+            frame.seq,
+            "history.snapshot",
+            EventClass::Canonical,
+            &payload,
+        )
+        .await;
+        return Ok(ack);
+    }
+
     let has_gap = if kind == "history.gap" {
         Some(frame.seq)
     } else {
@@ -465,16 +505,9 @@ pub async fn apply_snapshot(
     owner_user_id: i64,
     runtime_id: &str,
     session_id: &str,
-    frame: &EventIn,
+    frame_seq: i64,
+    snap: HistorySnapshot,
 ) -> Result<i64, sqlx::Error> {
-    let snap: HistorySnapshot = serde_json::from_value(
-        frame
-            .event
-            .get("payload")
-            .cloned()
-            .unwrap_or(Value::Object(Default::default())),
-    )
-    .unwrap_or(HistorySnapshot { messages: vec![] });
 
     sqlx::query(
         "DELETE FROM session_events
@@ -535,8 +568,9 @@ pub async fn apply_snapshot(
     // cursor advances past the snapshot, so canonical replay after the snapshot
     // is idempotent. Synthesized rows live in the reserved band (UNIQUE
     // (runtime_id, sequence) cannot collide with live sequences).
+    let ack_seq = frame_seq.min(live_cursor_cap(SNAPSHOT_SEQ_BAND));
     sqlx::query("UPDATE runtimes SET last_seq = ?1, gap_from = NULL WHERE runtime_id = ?2")
-        .bind(frame.seq.min(live_cursor_cap(SNAPSHOT_SEQ_BAND)))
+        .bind(ack_seq)
         .bind(runtime_id)
         .execute(&st.pool)
         .await?;
@@ -548,7 +582,6 @@ pub async fn apply_snapshot(
     // Ack within the live sequence range: the synthesized band rows are
     // server-side only. Acking the band cursor would jump the extension's
     // cursor past the live stream and make every later hello look desynced.
-    let ack_seq = frame.seq.min(live_cursor_cap(SNAPSHOT_SEQ_BAND));
     crate::dispatch::send_to_runtime(
         st,
         installation_id,
@@ -559,7 +592,7 @@ pub async fn apply_snapshot(
         runtime_id,
         session_id,
         messages = snap.messages.len(),
-        cursor = frame.seq,
+        cursor = ack_seq,
         "history snapshot applied"
     );
     let _ = owner_user_id;
@@ -650,3 +683,133 @@ pub async fn ensure_runtime(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn state() -> AppState {
+        let dir = std::env::temp_dir().join(format!("pihub-snap-{}", crate::db::new_id("")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        let cfg = crate::config::Config {
+            database_url: format!("sqlite://{}?mode=rwc", db.display()),
+            max_conn: 1,
+            ..Default::default()
+        };
+        let st = AppState::build(cfg).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password_hash, role)
+             VALUES (1, 'u', 'u@example.com', 'x', 'admin')",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO installations (id, user_id) VALUES ('inst_a', 1)")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        ensure_runtime(&st.pool, "rt_a", "inst_a", 1, &[]).await.unwrap();
+        st
+    }
+
+    fn ev(runtime: &str, seq: i64, event: Value) -> EventIn {
+        EventIn {
+            v: Some(1),
+            runtime_id: runtime.to_string(),
+            seq,
+            session: Some(SessionMetaIn {
+                native_id: Some("native-a".into()),
+                path: None,
+                name: None,
+                cwd: Some("/tmp".into()),
+                model: None,
+                thinking_level: None,
+                context_used: None,
+                context_max: None,
+            }),
+            event,
+        }
+    }
+
+    async fn canonical_texts(st: &AppState) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.text') FROM session_events
+              WHERE session_id = (SELECT id FROM sessions WHERE native_id = 'native-a')
+                AND class = 'canonical' AND (kind LIKE 'message.%' OR kind LIKE 'tool.%')
+              ORDER BY sequence",
+        )
+        .fetch_all(&st.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn flat_snapshot_replaces_transcript_and_acks_live_cursor() {
+        let st = state().await;
+        // Live streamed event (flat payload per contract).
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev("rt_a", 1, json!({"kind":"message.end","class":"canonical","message_id":"m1","role":"user","text":"live only"})),
+        )
+        .await
+        .unwrap();
+        // Snapshot in the SAME wire shape: messages flat on `event`. The old
+        // nested-payload-only read applied an empty snapshot and erased this.
+        let ack = ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev(
+                "rt_a",
+                2,
+                json!({"kind":"history.snapshot","class":"canonical","messages":[
+                    {"role":"user","text":"full one"},
+                    {"role":"assistant","text":"full two"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, 2, "ack is the live cursor, never the reserved band seq");
+        assert_eq!(
+            canonical_texts(&st).await,
+            vec!["full one", "full two"],
+            "transcript is replaced by the snapshot, not erased"
+        );
+        let cur: i64 = sqlx::query_scalar("SELECT last_seq FROM runtimes WHERE runtime_id = 'rt_a'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(cur, 2);
+    }
+
+    #[tokio::test]
+    async fn empty_snapshot_cannot_erase_transcript() {
+        let st = state().await;
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev("rt_a", 1, json!({"kind":"message.end","class":"canonical","message_id":"m1","role":"user","text":"keep me"})),
+        )
+        .await
+        .unwrap();
+        let ack = ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev("rt_a", 2, json!({"kind":"history.snapshot","class":"canonical","messages":[]})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, 1, "empty claim is refused; cursor held");
+        assert_eq!(canonical_texts(&st).await, vec!["keep me"]);
+    }
+}
