@@ -127,7 +127,7 @@ test("disabled lifecycle refuses to restart", () => {
 });
 
 test("queued follow-ups sync as user.queued; idle and hub input do not", () => {
-  const status = new StatusStore("s");
+  const status = new StatusStore(0);
   const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0 });
   const handlers = new Map<string, (e: any, c: any) => unknown>();
   const pi = {
