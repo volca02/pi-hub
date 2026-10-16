@@ -225,24 +225,33 @@ export function Dialog({
   wide?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
+  // Focus management runs only when the dialog opens, never on parent
+  // re-renders: callers pass inline onClose arrows, so depending on it would
+  // re-run this effect on every keystroke and steal focus back into the
+  // dialog (previously: the header close button, which is first in DOM order).
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey, true);
     const t = window.setTimeout(() => {
-      ref.current?.querySelector<HTMLElement>("input,textarea,button")?.focus();
+      const root = ref.current;
+      if (!root || root.contains(document.activeElement)) return; // don't steal focus
+      // Prefer form fields over chrome buttons so dialogs with inputs land on the first field.
+      root.querySelector<HTMLElement>("input,textarea,select")?.focus();
     }, 0);
     return () => {
       window.removeEventListener("keydown", onKey, true);
       window.clearTimeout(t);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
   return (
