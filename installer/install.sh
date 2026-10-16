@@ -28,9 +28,10 @@ die() {
 
 usage() {
     cat >&2 <<'EOF'
-usage: install.sh --endpoint URL [--force]
+usage: install.sh --endpoint URL [--force] [--insecure]
   --endpoint URL   hub base URL (https://..., or http://localhost/127.0.0.1)
   --force          overwrite an existing credentials.json
+  --insecure       allow plaintext http to a non-localhost (trusted LAN) endpoint
 Token is read from stdin or a hidden prompt; never from argv.
 Env: PI_HUB_EXT_DIR=<checkout>   copy files from a local repo checkout
      PI_HUB_EXT_URL=<base-url>   download files with curl
@@ -40,11 +41,13 @@ EOF
 
 ENDPOINT=""
 FORCE=0
+INSECURE=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --endpoint) [ $# -ge 2 ] || usage; ENDPOINT="$2"; shift 2 ;;
         --endpoint=*) ENDPOINT="${1#--endpoint=}"; shift ;;
         --force) FORCE=1; shift ;;
+        --insecure) INSECURE=1; shift ;;
         -h|--help) usage ;;
         *) usage ;;
     esac
@@ -52,10 +55,20 @@ done
 
 [ -n "$ENDPOINT" ] || usage
 
-# --- validate endpoint (https or explicit http localhost) -------------------
+# --- validate endpoint (https, explicit http localhost, or --insecure) ------
+CFG_EXTRA=""
 case "$ENDPOINT" in
     https://*) : ;;
-    http://localhost/*|http://127.0.0.1/*|http://localhost|http://127.0.0.1) : ;;
+    http://*)
+        case "$ENDPOINT" in
+            http://localhost/*|http://127.0.0.1/*|http://localhost|http://127.0.0.1) : ;;
+            *)
+                [ "$INSECURE" -eq 1 ] || die "endpoint must be https:// (or http://localhost / http://127.0.0.1); pass --insecure to allow a plaintext LAN endpoint"
+                printf 'WARNING: plaintext http endpoint; tokens and prompts travel unencrypted on the network.\n' >&2
+                CFG_EXTRA=$(printf ',\n  "allow_insecure": true')
+                ;;
+        esac
+        ;;
     *) die "endpoint must be https:// (or http://localhost / http://127.0.0.1)" ;;
 esac
 
@@ -175,7 +188,7 @@ if [ -f "$CFG_DIR/config.json" ] && [ "$FORCE" -eq 0 ]; then
     printf 'config.json already exists; keeping it (use --force to overwrite).\n' >&2
 else
     CFG_TMP="$CFG_DIR/.config.json.tmp.$$"
-    printf '{\n  "endpoint": "%s"\n}\n' "$ENDPOINT" > "$CFG_TMP"
+    printf '{\n  "endpoint": "%s"%s\n}\n' "$ENDPOINT" "$CFG_EXTRA" > "$CFG_TMP"
     chmod 600 "$CFG_TMP"
     mv "$CFG_TMP" "$CFG_DIR/config.json"
 fi

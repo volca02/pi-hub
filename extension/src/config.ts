@@ -16,6 +16,8 @@ import * as path from "node:path";
 export interface HubConfig {
   endpoint: string;
   installation_id?: string;
+  /** Explicit user opt-in for plaintext http to a non-localhost (trusted LAN) endpoint. */
+  allow_insecure?: boolean;
 }
 
 export interface HubCredentials {
@@ -56,8 +58,21 @@ export function ensureHubDir(dir = hubDir()): void {
   }
 }
 
+/** True when a URL is plaintext http to a non-localhost host. */
+export function isInsecureEndpoint(raw: string): boolean {
+  try {
+    const url = new URL(raw.trim());
+    return (
+      url.protocol === "http:" &&
+      !(url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1")
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** Validate an endpoint string. Returns an error message, or null when valid. */
-export function validateEndpoint(raw: string): string | null {
+export function validateEndpoint(raw: string, allowInsecure = false): string | null {
   if (typeof raw !== "string" || raw.trim().length === 0) return "endpoint is empty";
   let url: URL;
   try {
@@ -70,7 +85,8 @@ export function validateEndpoint(raw: string): string | null {
     if (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1") {
       return null;
     }
-    return "http:// is only allowed for localhost / 127.0.0.1";
+    if (allowInsecure) return null;
+    return "http:// is only allowed for localhost / 127.0.0.1 (set allow_insecure for a trusted LAN endpoint)";
   }
   return "endpoint must use https:// (or http://localhost)";
 }
@@ -113,11 +129,13 @@ export function loadConfig(dir = hubDir()): LoadedConfig {
     try {
       const obj = readJson(configPath) as any;
       if (obj && typeof obj === "object" && typeof obj.endpoint === "string") {
-        const err = validateEndpoint(obj.endpoint);
+        const allowInsecure = obj.allow_insecure === true;
+        const err = validateEndpoint(obj.endpoint, allowInsecure);
         if (err) {
           out.configError = err;
         } else {
           out.config = { endpoint: obj.endpoint.trim() };
+          if (allowInsecure) out.config.allow_insecure = true;
           if (typeof obj.installation_id === "string") out.config.installation_id = obj.installation_id;
         }
       } else {

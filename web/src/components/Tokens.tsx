@@ -84,6 +84,8 @@ export default function Tokens() {
   }
 
   const endpoint = `${location.origin}/api/v1/agent/ws`;
+  const isHttp = location.protocol === "http:";
+  const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
   const recipe = useMemo(
     () =>
       [
@@ -92,11 +94,11 @@ export default function Tokens() {
         ``,
         `curl -fsSLo /tmp/pi-hub-install.sh ${location.origin}/api/v1/install.sh`,
         `# inspect the script before running it, then:`,
-        `sh /tmp/pi-hub-install.sh --endpoint ${location.origin}`,
+        `sh /tmp/pi-hub-install.sh --endpoint ${location.origin}${isHttp && !isLocal ? " --insecure" : ""}`,
         `# the token is read from a hidden prompt or stdin, never an argument`,
         `# alternative: copy extension/src into ~/.pi/agent/extensions/pi-hub and run /hub-setup in pi`,
       ].join("\n"),
-    [version, endpoint],
+    [version, endpoint, isHttp, isLocal],
   );
 
   return (

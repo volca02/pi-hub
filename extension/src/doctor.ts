@@ -10,7 +10,7 @@
 import type { LoadedConfig } from "./config.ts";
 import { redactId } from "./config.ts";
 import type { Lifecycle } from "./lifecycle.ts";
-import { endpointToWsUrl } from "./config.ts";
+import { endpointToWsUrl, isInsecureEndpoint } from "./config.ts";
 
 export interface ProbeResult {
   http_ok: boolean;
@@ -48,6 +48,7 @@ export function doctorReport(lc: Lifecycle, opts: DoctorOptions, probe?: ProbeRe
     pi_version: snap.pi_version,
     configuration: cfg?.usable ? "valid" : cfg?.configError || cfg?.credentialsError ? "invalid" : "missing",
     endpoint: cfg?.config?.endpoint ?? null,
+    endpoint_insecure: Boolean(cfg?.config?.endpoint && cfg.config.allow_insecure && isInsecureEndpoint(cfg.config.endpoint)),
     credentials: cfg?.credentials ? "present (redacted)" : "missing",
     installation: cfg?.config?.installation_id ? redactId(cfg.config.installation_id) : null,
     runtime: redactId(lc.runtimeId),
@@ -85,7 +86,7 @@ export function doctorText(lc: Lifecycle, opts: DoctorOptions, probe?: ProbeResu
     "----------------------------------------------",
     `Extension        ${r.extension_version} (pi ${r.pi_version})`,
     `Configuration    ${r.configuration}`,
-    `Endpoint         ${r.endpoint ?? "-"}`,
+    `Endpoint         ${r.endpoint ?? "-"}${r.endpoint_insecure ? " [INSECURE http]" : ""}`,
     `Credentials      ${r.credentials}`,
     `Installation     ${r.installation ?? "-"}`,
     `Runtime          ${r.runtime}`,

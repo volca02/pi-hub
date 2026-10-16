@@ -9,6 +9,7 @@
 import {
   ensureHubDir,
   hubDir,
+  isInsecureEndpoint,
   loadConfig,
   validateEndpoint,
   writeConfig,
@@ -49,7 +50,17 @@ export async function hubSetup(ctx: ExtensionCommandContextT, lc: Lifecycle): Pr
     current?.config?.endpoint ?? "https://hub.example.com",
   );
   if (endpoint === undefined) return; // cancelled
-  const epErr = validateEndpoint(endpoint);
+  // Plaintext remote endpoints need an explicit opt-in (trusted LAN setups).
+  let allowInsecure = current?.config?.allow_insecure ?? false;
+  if (!allowInsecure && isInsecureEndpoint(endpoint)) {
+    const ok = await ctx.ui.confirm(
+      "Use insecure HTTP endpoint?",
+      `${endpoint.trim()} is not localhost and uses no TLS; tokens and prompts travel unencrypted. Only proceed on a trusted LAN.`,
+    );
+    if (!ok) return;
+    allowInsecure = true;
+  }
+  const epErr = validateEndpoint(endpoint, allowInsecure);
   if (epErr) {
     ctx.ui.notify(`Invalid endpoint: ${epErr}`, "error");
     return;
@@ -73,7 +84,7 @@ export async function hubSetup(ctx: ExtensionCommandContextT, lc: Lifecycle): Pr
 
   try {
     ensureHubDir();
-    writeConfig({ endpoint: endpoint.trim() });
+    writeConfig({ endpoint: endpoint.trim(), allow_insecure: allowInsecure || undefined });
     writeCredentials({ token: token.trim() });
   } catch (e) {
     ctx.ui.notify(`hub-setup: write failed: ${(e as Error).message}`, "error");

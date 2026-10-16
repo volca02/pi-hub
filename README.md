@@ -36,6 +36,7 @@ On a machine running Pi:
 ```sh
 curl -fsSLo /tmp/pi-hub-install.sh http://<hub>/api/v1/install.sh
 sh /tmp/pi-hub-install.sh --endpoint http://<hub>   # reads token from stdin
+# plaintext http to a LAN host additionally needs --insecure
 # or manually: /hub-setup inside pi, then /hub-doctor
 ```
 
