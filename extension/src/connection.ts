@@ -217,11 +217,29 @@ export class ConnectionWorker {
       this.scheduleReconnect();
       return;
     }
+    // Any previous socket is disposed here: a lingering one keeps firing
+    // close events into this worker, each of which would spawn another
+    // connect that evicts the live socket - an endless replace-war.
+    this.destroySocket();
     this.ws = ws;
-    ws.addEventListener("open", () => this.onOpen());
-    ws.addEventListener("message", (ev: any) => this.onMessage(ev));
-    ws.addEventListener("close", (ev: any) => this.onClose(ev));
+    ws.addEventListener("open", () => {
+      if (this.ws !== ws) return; // stale socket
+      this.onOpen();
+    });
+    ws.addEventListener("message", (ev: any) => {
+      if (this.ws !== ws) return; // stale socket
+      this.onMessage(ev);
+    });
+    ws.addEventListener("close", (ev: any) => {
+      // Identity check: only the CURRENT socket's close may act. A replaced
+      // or destroyed socket's close arriving here would reconnect and evict
+      // the healthy connection, forever.
+      if (this.ws !== ws) return;
+      this.ws = null;
+      this.onClose(ev);
+    });
     ws.addEventListener("error", () => {
+      if (this.ws !== ws) return; // stale socket
       this.deps.setLastError("websocket error");
     });
     this.helloTimer = this.deps.setTimeout(() => {
@@ -248,6 +266,7 @@ export class ConnectionWorker {
 
   private scheduleReconnect(): void {
     if (!this.alive()) return;
+    if (this.reconnectTimer) return; // one pending attempt is enough
     this.cancelHeartbeat();
     this.helloOk = null;
     this.deps.setConnectedSince(null);

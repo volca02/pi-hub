@@ -466,3 +466,36 @@ test("same-size ascii frame is within budget and goes out", async () => {
   const evFrames = h.sent().filter((f) => f.type === "event");
   expect(evFrames.length).toBe(1);
 });
+
+test("a replaced socket's late close cannot start a reconnect war", async () => {
+  const h = harness();
+  handshake(h);
+  const first = h.socket();
+  // Normal drop: worker reconnects.
+  first.fireClose(1006);
+  h.clock.advance(1000);
+  expect(h.sockets.length).toBe(2);
+  const second = h.socket();
+  second.fireOpen();
+  second.fireMessage({
+    v: 1, type: "hello.ok", runtime_id: "rt_test", epoch: 2, last_seq: 0,
+    needs_snapshot: false, heartbeat_interval_ms: 15000, max_frame_bytes: 262144, protocol: 1,
+  });
+  // The server now evicts the FIRST (already-dead) socket with 4409. Its
+  // close event reaches the still-listening worker: with the identity guard
+  // it must be ignored; without it, a third connect evicts the healthy one.
+  first.fireClose(4409);
+  h.clock.advance(1000);
+  await settle();
+  expect(h.sockets.length).toBe(2);
+});
+
+test("scheduleReconnect is idempotent (one pending attempt max)", () => {
+  const h = harness();
+  handshake(h);
+  const s = h.socket();
+  s.fireClose(1006);
+  s.fireClose(1006); // second close from the same socket while retry pending
+  h.clock.advance(1000);
+  expect(h.sockets.length).toBe(2);
+});

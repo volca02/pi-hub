@@ -229,7 +229,21 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     case "agent.state": {
       const ap = p as unknown as AgentStatePayload;
       busy = !!ap.busy;
-      items.push({ ...newItem(ev, "agent.state"), busy, payload: p });
+      const it = { ...newItem(ev, "agent.state"), busy, payload: p };
+      // Consecutive identical presence rows collapse into one (updated in
+      // place): a reconnect storm used to fill the transcript with "agent
+      // idle" + the same connection error over and over.
+      const last = items[items.length - 1];
+      if (
+        last &&
+        last.kind === "agent.state" &&
+        !!last.payload?.busy === busy &&
+        String(last.payload?.err ?? "") === String(ap.err ?? "")
+      ) {
+        items[items.length - 1] = { ...it, events: last.events.concat(ev) };
+      } else {
+        items.push(it);
+      }
       break;
     }
     case "session.meta": {
