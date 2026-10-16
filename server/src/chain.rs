@@ -197,7 +197,21 @@ pub async fn apply_push(
         .bind(&tool_call_id)
         .execute(&mut *tx)
         .await?;
-        if rows.rows_affected() > 0 {
+        if rows.rows_affected() == 0 {
+            // Entry already stored - possibly a corpse of some reset's
+            // supersede sweep. The chain claims its entries: revive the row,
+            // or a reinit re-push (resync, second runtime) would leave the
+            // whole history hidden with nothing left to insert.
+            sqlx::query(
+                "UPDATE session_events SET superseded = 0, payload = ?1
+                  WHERE session_id = ?2 AND entry_id = ?3 AND superseded = 1",
+            )
+            .bind(payload.to_string())
+            .bind(session_id)
+            .bind(&e.entry_id)
+            .execute(&mut *tx)
+            .await?;
+        } else {
             inserted += 1;
             let row_id: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM session_events WHERE session_id = ?1 AND entry_id = ?2",
@@ -628,6 +642,26 @@ mod chain_tests {
         assert!(matches!(t.apply(&p).await, ApplyOutcome::Applied { .. }));
         assert_eq!(t.tip().await, (Some("b".into()), 2, 1));
         assert_eq!(t.visible().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn same_runtime_reinit_repush_keeps_history_visible() {
+        // /reload rebuilds the client chain index and re-inits from root with
+        // ids the server already stores: the wipe sweep must not strand rows
+        // the re-push "already has" (prod incident: whole transcript hidden,
+        // web left with only post-reset live rows).
+        let t = setup("reinit-repush").await;
+        let p = t.push(None, vec![entry("a", None, "one"), entry("b", Some("a"), "two")]);
+        t.apply(&p).await;
+        t.apply(&p).await; // re-init re-push: inserted 0, wipe ran first
+        assert_eq!(t.visible().await.len(), 2, "chain claims its own entries");
+        let hidden: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_events WHERE entry_id IS NOT NULL AND superseded = 1",
+        )
+        .fetch_one(&t.st.pool)
+        .await
+        .unwrap();
+        assert_eq!(hidden, 0);
     }
 
     #[tokio::test]
