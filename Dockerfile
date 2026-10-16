@@ -18,6 +18,7 @@ WORKDIR /src/server
 COPY server/Cargo.toml server/Cargo.lock ./
 COPY server/src ./src
 COPY server/migrations ./migrations
+COPY extension/src /src/extension/src
 COPY --from=web /build/dist /src/web/dist
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
 RUN cargo build --release
