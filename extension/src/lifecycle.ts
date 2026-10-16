@@ -22,7 +22,13 @@ import { Outbox, type OutboxRecord } from "./outbox.ts";
 import { buildSnapshot } from "./events.ts";
 import { CommandExecutor, Dispatch } from "./dispatch.ts";
 import { classOf } from "./protocol.ts";
-import type { CommandExecuteFrame, CommandStatusValue, SessionMetaFrame } from "./protocol.ts";
+import type {
+  CommandExecuteFrame,
+  CommandStatusValue,
+  HistoryMessage,
+  OutboxEvent,
+  SessionMetaFrame,
+} from "./protocol.ts";
 import { StatusStore } from "./status.ts";
 import type { ExtensionAPIT, ExtensionContextT, SessionEntryT } from "./pi-shim.js";
 
@@ -275,9 +281,23 @@ export class Lifecycle {
       }),
       sendBuffer: this.sendBuffer,
       pumpOutbox: () => this.outbox.drain(this.sendBuffer, 256, 512 * 1024),
-      buildSnapshot: async () => this.buildSnapshot(),
+      buildSnapshot: async (reason, maxBytes) => this.buildSnapshot(reason, maxBytes),
       enqueueSnapshot: (payload: unknown) => {
-        this.outbox.tryEnqueue("history.snapshot", payload as Record<string, unknown>);
+        // The snapshot is the repair path for a held server cursor: it goes to
+        // the FRONT of the send buffer so it can pass a stalled canonical
+        // (via the outbox it would queue behind the very record that is stuck).
+        const ev: OutboxEvent = {
+          kind: "history.snapshot",
+          class: "canonical",
+          payload: (payload ?? { messages: [] }) as Record<string, unknown>,
+        };
+        let bytes: number;
+        try {
+          bytes = JSON.stringify(ev).length;
+        } catch {
+          return; // non-serializable: drop defensively, resync stays armed
+        }
+        this.sendBuffer.unshift({ ev, bytes });
         this.outbox.markResyncHandled();
         this.updatePending();
       },
@@ -334,12 +354,34 @@ export class Lifecycle {
     }
   }
 
-  /** Build a history snapshot via the session manager bound in this generation. */
-  private async buildSnapshot(): Promise<unknown | null> {
+  /**
+   * Build a history snapshot via the session manager bound in this generation.
+   * The payload is guaranteed to serialize within `maxBytes`: the builder caps
+   * every field by the budget, and we then drop oldest messages (keeping the
+   * most recent tail) until the serialization fits. A snapshot that cannot
+   * ever fit one frame must never be produced - the worker treats oversized
+   * frames as a resync signal, and an unshrinkable payload would be a loop.
+   */
+  private async buildSnapshot(reason: "gap" | "cold" | "resync", maxBytes: number): Promise<unknown | null> {
+    void reason;
     const sm = this.sessionManagerRef;
     if (!sm) return null;
+    const budget = Math.max(1024, Math.floor(maxBytes));
     try {
-      return buildSnapshot(sm, this.model, this.thinkingLevel);
+      const snap = buildSnapshot(sm, this.model, this.thinkingLevel, budget);
+      let messages: HistoryMessage[] = snap.messages;
+      for (;;) {
+        const payload = messages === snap.messages ? snap : { ...snap, messages };
+        let size: number;
+        try {
+          size = JSON.stringify(payload).length;
+        } catch {
+          return { messages: [] };
+        }
+        if (size <= budget || messages.length === 0) return payload;
+        const drop = Math.max(1, Math.floor(messages.length / 4));
+        messages = messages.slice(drop);
+      }
     } catch (e) {
       this.setLastError(`snapshot: ${(e as Error).message}`);
       return null;

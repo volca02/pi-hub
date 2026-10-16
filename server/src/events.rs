@@ -183,10 +183,23 @@ pub async fn ingest_event(
     if kind == "history.snapshot" {
         let cursor = current_ack(pool, runtime_id).await?;
         if frame.seq > cursor + MAX_HOLE {
-            // A snapshot far ahead of the cursor means a desynchronized runtime;
-            // applying it would silently drop the events in between.
-            tracing::warn!(runtime_id, seq = frame.seq, cursor, "snapshot refused: too far ahead");
-            return Ok(cursor);
+            // A snapshot far ahead of the cursor normally means a desynchronized
+            // runtime; applying it would silently drop the events in between.
+            // It is still the sanctioned repair when the session has no stored
+            // rows (cold) or an explicit gap is open (loss acknowledged): in
+            // those cases refusing it would deadlock the runtime, because the
+            // stalled canonical at the buffer head blocks every later event.
+            let gap_open = runtime_row(pool, runtime_id).await?.and_then(|r| r.2).is_some();
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM session_events WHERE session_id = ?1",
+            )
+            .bind(&session_id)
+            .fetch_one(pool)
+            .await?;
+            if !gap_open && rows > 0 {
+                tracing::warn!(runtime_id, seq = frame.seq, cursor, "snapshot refused: too far ahead");
+                return Ok(cursor);
+            }
         }
         return apply_snapshot(st, installation_id, owner_user_id, runtime_id, &session_id, frame).await;
     }
@@ -499,11 +512,15 @@ pub async fn apply_snapshot(
         .bind(seq.to_string())
         .execute(&st.pool)
         .await;
+    // Ack within the live sequence range: the synthesized band rows are
+    // server-side only. Acking the band cursor would jump the extension's
+    // cursor past the live stream and make every later hello look desynced.
+    let ack_seq = frame.seq.min(live_cursor_cap(SNAPSHOT_SEQ_BAND));
     crate::dispatch::send_to_runtime(
         st,
         installation_id,
         runtime_id,
-        &json!({"v": 1, "type": "event.ack", "runtime_id": runtime_id, "seq": frame.seq}),
+        &json!({"v": 1, "type": "event.ack", "runtime_id": runtime_id, "seq": ack_seq}),
     );
     tracing::info!(
         runtime_id,
@@ -514,7 +531,9 @@ pub async fn apply_snapshot(
     );
     let _ = owner_user_id;
     broadcast_session(st, session_id).await;
-    Ok(seq)
+    // The caller acks with this value: return the new live cursor, never a
+    // sequence inside the reserved snapshot band.
+    Ok(ack_seq)
 }
 
 /// Highest contiguous durable cursor for a runtime (hello.ok.last_seq).

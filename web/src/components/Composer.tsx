@@ -119,9 +119,12 @@ export default function Composer({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  /* Show outstanding prompts AND any non-prompt command that has not reached
+     * a quiet terminal state (interrupt/compact/set_thinking results must be
+     * visible — an abort that silently vanished is the worst UX). */
   const mine = commands
-    .filter((c) => c.kind === "prompt" && c.status !== "completed" && c.status !== "cancelled")
-    .slice(0, 3);
+    .filter((c) => c.status !== "completed" && c.status !== "cancelled")
+    .slice(0, 4);
 
   return (
     <div className="shrink-0 border-t border-zinc-200 bg-zinc-50 px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900/60">
@@ -159,6 +162,7 @@ export default function Composer({
             <Badge tone={busy ? "amber" : "zinc"}>{busy ? "busy" : "idle"}</Badge>
             {mine.map((c) => (
               <Badge key={c.id} tone={STATUS_TONE[c.status] ?? "zinc"}>
+                {c.kind !== "prompt" ? `${c.kind} ` : ""}
                 <span className="mono">{c.id.slice(0, 8)}</span> {c.status}
                 {c.status === "pending" && typeof c.position === "number" ? ` · #${c.position}` : ""}
                 {c.error ? ` · ${c.error}` : ""}

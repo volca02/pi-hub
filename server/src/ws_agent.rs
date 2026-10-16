@@ -371,7 +371,23 @@ async fn handle_text(
                         };
                         let _ = send_frame(tx, &serde_json::to_value(ack).unwrap_or(Value::Null));
                     }
-                    Err(e) => tracing::warn!(error = %e, runtime_id, "event ingest failed"),
+                    Err(e) => {
+                        // Always answer an event frame: an extension that never
+                        // sees an ack parks its canonical stream forever. On
+                        // ingest failure, ack the current cursor so the agent
+                        // keeps its replay record and retries at its own pace.
+                        tracing::warn!(error = %e, runtime_id, "event ingest failed");
+                        let cur = crate::events::durable_cursor(&st.pool, runtime_id)
+                            .await
+                            .unwrap_or(0);
+                        let ack = EventAck {
+                            v: 1,
+                            kind: "event.ack",
+                            runtime_id: runtime_id.to_string(),
+                            seq: cur,
+                        };
+                        let _ = send_frame(tx, &serde_json::to_value(ack).unwrap_or(Value::Null));
+                    }
                 }
             }
             _ => {}

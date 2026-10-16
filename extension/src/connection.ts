@@ -57,8 +57,10 @@ export interface ConnectionDeps {
   sendBuffer: OutboxRecord[];
   /** Move records from the outbox into sendBuffer. Returns moved count. */
   pumpOutbox: () => number;
-  /** Build a history snapshot frame (may be async; must never throw). */
-  buildSnapshot: (reason: "gap" | "cold" | "resync") => Promise<unknown | null>;
+  /** Build a history snapshot frame (may be async; must never throw).
+   * `maxBytes` is the hard wire budget: the builder MUST return a payload
+   * that serializes within it (the worker has no way to shrink it). */
+  buildSnapshot: (reason: "gap" | "cold" | "resync", maxBytes: number) => Promise<unknown | null>;
   enqueueSnapshot: (payload: unknown) => void;
   onCommand: (frame: CommandExecuteFrame) => void;
   onState: (s: "connecting" | "auth" | "synced" | "syncing" | "offline" | "error" | "degraded") => void;
@@ -84,6 +86,15 @@ const BACKOFF_BASE_MS = 1000;
 const BACKOFF_CAP_MS = 30000;
 const DEFAULT_HEARTBEAT_MS = 15000;
 
+// Snapshot sizing: a history.snapshot must always fit in one event frame.
+// The build budget is a fraction of max_frame_bytes (envelope + session meta
+// + JSON escaping headroom); each consecutive oversize drop halves it. A
+// hard attempt cap makes the oversize path bounded work, never a loop.
+const SNAPSHOT_BUDGET_FACTOR = 0.6;
+const SNAPSHOT_BUDGET_MIN_FACTOR = 0.03;
+const SNAPSHOT_MIN_BUDGET_BYTES = 1024;
+const MAX_SNAPSHOT_OVERSIZE_ATTEMPTS = 6;
+
 export class ConnectionWorker {
   private ws: WebSocketLike | null = null;
   private closed = false;
@@ -100,6 +111,9 @@ export class ConnectionWorker {
   private helloOk: HelloOkFrame | null = null;
   private needsSnapshot = false;
   private snapshotInFlight = false;
+  private snapshotBudgetFactor = SNAPSHOT_BUDGET_FACTOR;
+  private oversizeSnapshots = 0;
+  private stalledTimer: TickHandle | null = null;
 
   private deps: ConnectionDeps;
 
@@ -156,13 +170,14 @@ export class ConnectionWorker {
   }
 
   private cancelTimers(): void {
-    for (const t of [this.helloTimer, this.heartbeatTimer, this.staleTimer, this.reconnectTimer]) {
+    for (const t of [this.helloTimer, this.heartbeatTimer, this.staleTimer, this.reconnectTimer, this.stalledTimer]) {
       if (t) t.cancel();
     }
     this.helloTimer = null;
     this.heartbeatTimer = null;
     this.staleTimer = null;
     this.reconnectTimer = null;
+    this.stalledTimer = null;
   }
 
   private backoffMs(): number {
@@ -286,6 +301,7 @@ export class ConnectionWorker {
     }
     this.attempt = 0;
     this.helloOk = frame;
+    this.oversizeSnapshots = 0; // new handshake: fresh oversize attempt window
     this.deps.setConnectedSince(this.deps.now());
     this.deps.onHelloOk?.(frame);
     if (typeof frame.heartbeat_interval_ms === "number" && frame.heartbeat_interval_ms > 0) {
@@ -319,7 +335,30 @@ export class ConnectionWorker {
     }
     this.awaitingAck = false;
     this.updateSyncState();
+    const head = this.deps.sendBuffer[0];
+    if (
+      head &&
+      head.ev.class === "canonical" &&
+      typeof head.seq === "number" &&
+      head.seq > this.lastSeq
+    ) {
+      // The server holds its cursor below our oldest un-acknowledged canonical
+      // (a hole in the stream). Re-pumping right now would ping-pong retransmit
+      // <->held-ack at wire speed and burn CPU on both ends. Retry at heartbeat
+      // cadence instead; the snapshot path (which may have been enqueued at the
+      // buffer head meanwhile) is what actually repairs the cursor.
+      this.scheduleStalledRetry();
+      return;
+    }
     this.pump();
+  }
+
+  private scheduleStalledRetry(): void {
+    if (this.stalledTimer) return;
+    this.stalledTimer = this.deps.setTimeout(() => {
+      this.stalledTimer = null;
+      if (this.alive() && this.helloOk) this.pump();
+    }, this.heartbeatMs);
   }
 
   private trimBuffer(durableSeq: number): void {
@@ -359,23 +398,33 @@ export class ConnectionWorker {
           continue;
         }
       }
-      if (rec.ev.class === "canonical" && this.awaitingAck) {
-        // One canonical in flight: stop until its ack arrives. Transients
-        // behind it still go out below when they reach the head.
-        break;
-      }
-      if (typeof rec.seq !== "number") rec.seq = ++this.seq;
-      const frame = buildEventFrame(this.deps.runtimeId, rec.seq, rec.ev, session);
+      const isSnapshot = rec.ev.kind === "history.snapshot";
+      // One canonical in flight: stop until its ack arrives. Transients behind
+      // it still go out below when they reach the head. history.snapshot is
+      // exempt: it is the repair path for a held cursor and must be allowed to
+      // pass a stalled canonical (the server acks it out-of-band).
+      if (rec.ev.class === "canonical" && this.awaitingAck && !isSnapshot) break;
+      // Tentative sequence: this.seq advances only when the frame actually
+      // goes out. Dropped records must never burn sequence numbers - holes in
+      // the stream would hold the server's ack cursor forever.
+      const seq = typeof rec.seq === "number" ? rec.seq : this.seq + 1;
+      const frame = buildEventFrame(this.deps.runtimeId, seq, rec.ev, session);
       const text = encodeFrame(frame);
       if (text.length > this.maxFrameBytes) {
+        buf.shift(); // never re-send the identical oversized frame
         if (classOf(rec.ev.kind) === "canonical") {
-          this.deps.setLastError(`canonical event exceeds max_frame_bytes; requesting resync`);
-          this.needsSnapshot = true;
-          buf.shift(); // replaced by a snapshot
-        } else {
-          buf.shift();
+          if (isSnapshot) {
+            this.onOversizeSnapshot();
+          } else {
+            this.deps.setLastError(`canonical event exceeds max_frame_bytes; requesting resync`);
+            this.needsSnapshot = true; // replaced by a snapshot
+          }
         }
         continue;
+      }
+      if (typeof rec.seq !== "number") {
+        rec.seq = seq;
+        this.seq = seq;
       }
       this.rawSendRaw(text);
       sentAny = true;
@@ -383,6 +432,12 @@ export class ConnectionWorker {
         // transient events need no replay: drop from buffer once written
         buf.shift();
         continue;
+      }
+      if (isSnapshot) {
+        this.oversizeSnapshots = 0;
+        if (this.awaitingAck) continue; // passed ahead of a stalled canonical
+        this.awaitingAck = true;
+        break;
       }
       // Wait for the ack of the oldest un-acked canonical before sending
       // more canonicals. This bounds the buffer and keeps a clean replay
@@ -394,13 +449,45 @@ export class ConnectionWorker {
     void this.maybeSendSnapshot("resync");
   }
 
+  private snapshotBudgetBytes(): number {
+    return Math.max(
+      SNAPSHOT_MIN_BUDGET_BYTES,
+      Math.floor(this.maxFrameBytes * this.snapshotBudgetFactor),
+    );
+  }
+
+  /**
+   * An oversized history.snapshot is bounded repair work, not a loop: each
+   * oversize drop halves the build budget (the builder must respect it) and
+   * after MAX_SNAPSHOT_OVERSIZE_ATTEMPTS we stop asking for snapshots until
+   * the server requests one. This must never spin the host process.
+   */
+  private onOversizeSnapshot(): void {
+    this.oversizeSnapshots++;
+    if (this.oversizeSnapshots >= MAX_SNAPSHOT_OVERSIZE_ATTEMPTS) {
+      this.needsSnapshot = false;
+      this.deps.setLastError(
+        `history.snapshot exceeded max_frame_bytes ${this.oversizeSnapshots} times; resync paused until next snapshot.request`,
+      );
+      return;
+    }
+    this.snapshotBudgetFactor = Math.max(
+      SNAPSHOT_BUDGET_MIN_FACTOR,
+      this.snapshotBudgetFactor / 2,
+    );
+    this.needsSnapshot = true;
+    this.deps.setLastError(
+      `history.snapshot exceeded max_frame_bytes; rebuilding within ${this.snapshotBudgetBytes()} bytes`,
+    );
+  }
+
   private async maybeSendSnapshot(reason: "gap" | "cold" | "resync"): Promise<void> {
     if (!this.alive() || !this.helloOk || this.snapshotInFlight) return;
     const resync = this.deps.outboxStats().resyncRequired;
     if (!this.needsSnapshot && !resync) return;
     this.snapshotInFlight = true;
     try {
-      const payload = await this.deps.buildSnapshot(reason);
+      const payload = await this.deps.buildSnapshot(reason, this.snapshotBudgetBytes());
       if (!this.alive()) return;
       this.snapshotInFlight = false;
       if (payload == null) return;

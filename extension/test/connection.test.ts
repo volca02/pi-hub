@@ -80,7 +80,15 @@ interface Harness {
   errors: string[];
 }
 
-function harness(opts: { gen?: number; currentGen?: () => number; buffer?: OutboxRecord[] } = {}): Harness {
+interface HarnessOpts {
+  gen?: number;
+  currentGen?: () => number;
+  buffer?: OutboxRecord[];
+  buildSnapshot?: (reason: "gap" | "cold" | "resync", maxBytes: number) => Promise<unknown | null>;
+  enqueueSnapshot?: (payload: unknown) => void;
+}
+
+function harness(opts: HarnessOpts = {}): Harness {
   const clock = new FakeClock();
   const sockets: FakeSocket[] = [];
   const factory: WebSocketFactory = () => {
@@ -108,8 +116,9 @@ function harness(opts: { gen?: number; currentGen?: () => number; buffer?: Outbo
     outboxStats: () => ({ events: 0, bytes: 0, droppedIntermediate: 0, resyncRequired: false }),
     sendBuffer: buffer,
     pumpOutbox: () => 0,
-    buildSnapshot: async () => ({ messages: [{ role: "user", text: "hello" }] }),
-    enqueueSnapshot: () => {},
+    buildSnapshot:
+      opts.buildSnapshot ?? (async () => ({ messages: [{ role: "user", text: "hello" }] })),
+    enqueueSnapshot: opts.enqueueSnapshot ?? (() => {}),
     onCommand: (f) => commands.push(f),
     onState: (s) => states.push(s),
     onAuthFailure: (c) => authFailures.push(c),
@@ -139,6 +148,21 @@ function harness(opts: { gen?: number; currentGen?: () => number; buffer?: Outbo
 function canon(messageId: string): OutboxRecord {
   const ev: OutboxEvent = { kind: "message.end", class: "canonical", payload: { message_id: messageId, role: "user", text: messageId } };
   return { ev, bytes: 50 };
+}
+
+function snapshotRecord(payload: unknown): OutboxRecord {
+  const ev: OutboxEvent = { kind: "history.snapshot", class: "canonical", payload: payload as Record<string, unknown> };
+  return { ev, bytes: 0 };
+}
+
+/** Drain the microtask chain (snapshot build -> enqueue -> pump cycles). */
+async function settle(ticks = 400): Promise<void> {
+  for (let i = 0; i < ticks; i++) await Promise.resolve();
+}
+
+function snapshotEnqueuer(buffer: OutboxRecord[]): (payload: unknown) => void {
+  // Mirrors the lifecycle: the snapshot goes to the FRONT of the send buffer.
+  return (payload) => buffer.unshift(snapshotRecord(payload));
 }
 
 function handshake(h: Harness, helloOk: Record<string, unknown> = {}): void {
@@ -248,6 +272,92 @@ test("snapshot.request from server triggers snapshot build (no throw)", async ()
   await Promise.resolve();
   await Promise.resolve();
   expect(h.errors.filter((e) => e.includes("snapshot")).length).toBe(0);
+});
+
+test("snapshot builder receives the wire budget and a fitting snapshot is sent at the next seq", async () => {
+  const buffer: OutboxRecord[] = [];
+  const budgets: number[] = [];
+  const h = harness({
+    buffer,
+    buildSnapshot: async (_r, maxBytes) => {
+      budgets.push(maxBytes);
+      return { messages: [{ role: "user", text: "hi" }] };
+    },
+    enqueueSnapshot: snapshotEnqueuer(buffer),
+  });
+  handshake(h, { max_frame_bytes: 65536, needs_snapshot: true });
+  await settle();
+  expect(budgets.length).toBe(1); // budget-respecting builder is never re-asked
+  expect(budgets[0]).toBe(Math.floor(65536 * 0.6));
+  const evs = h.sent().filter((f) => f.type === "event");
+  expect(evs.length).toBe(1);
+  expect(evs[0]!.seq).toBe(1);
+  expect((evs[0]!.event as { kind: string }).kind).toBe("history.snapshot");
+});
+
+test("oversized snapshot converges: halved budgets, capped attempts, no sequence burn", async () => {
+  const buffer: OutboxRecord[] = [];
+  const budgets: number[] = [];
+  const h = harness({
+    buffer,
+    buildSnapshot: async (_r, maxBytes) => {
+      budgets.push(maxBytes);
+      // Pathological builder: ignores the budget, payload always too big.
+      return { messages: [{ role: "user", text: "x".repeat(100_000) }] };
+    },
+    enqueueSnapshot: snapshotEnqueuer(buffer),
+  });
+  handshake(h, { max_frame_bytes: 65536, needs_snapshot: true });
+  await settle();
+  // bounded number of rebuilds (6 attempts), strictly shrinking budgets
+  expect(budgets.length).toBeGreaterThanOrEqual(2);
+  expect(budgets.length).toBeLessThanOrEqual(7);
+  for (let i = 1; i < budgets.length; i++) expect(budgets[i]! <= budgets[i - 1]!).toBe(true);
+  // nothing oversized ever left the socket
+  expect(h.sent().filter((f) => f.type === "event").length).toBe(0);
+  // and the resync pause is reported
+  expect(h.errors.some((e) => e.includes("resync paused"))).toBe(true);
+  // dropped frames never burned sequence numbers: next canonical sends as seq 1
+  buffer.length = 0;
+  buffer.push(canon("m1"));
+  h.socket().fireMessage({ v: 1, type: "event.ack", runtime_id: "rt_test", seq: 0 });
+  const evs = h.sent().filter((f) => f.type === "event");
+  expect(evs.length).toBe(1);
+  expect(evs[0]!.seq).toBe(1);
+});
+
+test("held ack paces retries at heartbeat cadence instead of wire-speed retransmit", () => {
+  const buffer = [canon("m1")];
+  const h = harness({ buffer });
+  handshake(h); // m1 goes out as seq 1, awaiting ack
+  const before = h.sent().filter((f) => f.type === "event").length;
+  expect(before).toBe(1);
+  // server holds the cursor below our head canonical (unresolved hole)
+  h.socket().fireMessage({ v: 1, type: "event.ack", runtime_id: "rt_test", seq: 0 });
+  expect(h.sent().filter((f) => f.type === "event").length).toBe(1); // no instant retransmit
+  h.clock.advance(15000);
+  expect(h.sent().filter((f) => f.type === "event").length).toBe(2); // one paced retry
+});
+
+test("snapshot passes ahead of a stalled canonical and its ack clears the stall", async () => {
+  const buffer: OutboxRecord[] = [canon("m1")]; // already in flight -> stall scenario
+  const h = harness({
+    buffer,
+    buildSnapshot: async () => ({ messages: [{ role: "user", text: "repaired" }] }),
+    enqueueSnapshot: snapshotEnqueuer(buffer),
+  });
+  handshake(h); // m1 -> seq 1, awaitingAck
+  h.socket().fireMessage({ v: 1, type: "event.ack", runtime_id: "rt_test", seq: 0 }); // held
+  h.socket().fireMessage({ v: 1, type: "snapshot.request", reason: "gap" });
+  await settle();
+  const evs = h.sent().filter((f) => f.type === "event");
+  // m1 (seq 1) then snapshot (seq 2) - the snapshot passed ahead of the stall
+  expect(evs.length).toBe(2);
+  expect((evs[1]!.event as { kind: string }).kind).toBe("history.snapshot");
+  expect(evs[1]!.seq).toBe(2);
+  // server applies it and acks at seq 2: both records retire
+  h.socket().fireMessage({ v: 1, type: "event.ack", runtime_id: "rt_test", seq: 2 });
+  expect(buffer.length).toBe(0);
 });
 
 test("obsolete generation makes callbacks no-ops", () => {

@@ -361,14 +361,24 @@ function simpleHash(s: string): number {
  * Build a history.snapshot payload from ctx.sessionManager.getBranch().
  * Size-capped; compaction boundaries reset the flattened view (only the
  * entries after the last compaction entry plus the summary are sent).
+ *
+ * `maxTotalBytes` is the wire budget supplied by the connection worker
+ * (max_frame_bytes minus envelope headroom). All per-field caps are derived
+ * from it so the payload cannot exceed one frame; the lifecycle applies a
+ * final serialize-and-trim guarantee on top.
  */
 export function buildSnapshot(
   sm: { getBranch: (fromId?: string) => SessionEntryT[] },
   model?: string,
   thinkingLevel?: string,
+  maxTotalBytes?: number,
 ): { messages: HistoryMessage[]; model?: string; thinking_level?: string } {
   void model;
   void thinkingLevel;
+  const cap = Math.max(1024, Math.min(MAX_SNAPSHOT_TOTAL, maxTotalBytes ?? MAX_SNAPSHOT_TOTAL));
+  const textCap = Math.max(256, Math.min(MAX_SNAPSHOT_TEXT, Math.floor(cap / 8)));
+  const thinkingCap = Math.max(128, Math.min(2048, Math.floor(cap / 16)));
+  const argsCap = Math.max(128, Math.min(512, Math.floor(cap / 32)));
   const entries = sm.getBranch() ?? [];
   let startIdx = 0;
   for (let i = entries.length - 1; i >= 0; i--) {
@@ -384,7 +394,7 @@ export function buildSnapshot(
     try {
       if (e.type === "compaction") {
         const ce = e as { summary?: string; timestamp?: string };
-        const text = truncate(String(ce.summary ?? ""), MAX_SNAPSHOT_TEXT);
+        const text = truncate(String(ce.summary ?? ""), textCap);
         if (text) push({ role: "assistant", text: `[compaction summary] ${text}`, ts_ms: dateMs(ce.timestamp) });
         continue;
       }
@@ -394,16 +404,16 @@ export function buildSnapshot(
       const role = roleOf(msg);
       const ts = msgTs(msg);
       if (role === "user") {
-        push({ role: "user", text: truncate(textOf((msg as { content?: unknown }).content), MAX_SNAPSHOT_TEXT), ts_ms: ts });
+        push({ role: "user", text: truncate(textOf((msg as { content?: unknown }).content), textCap), ts_ms: ts });
       } else if (role === "assistant") {
         const content = (msg as { content?: unknown }).content;
         const m: HistoryMessage = {
           role: "assistant",
-          text: truncate(textOf(content), MAX_SNAPSHOT_TEXT),
+          text: truncate(textOf(content), textCap),
           ts_ms: ts,
         };
         const th = thinkingOf(content);
-        if (th) m.thinking = truncate(th, 2048);
+        if (th) m.thinking = truncate(th, thinkingCap);
         push(m);
         for (const tc of toolCallsOf(content)) {
           let args = "";
@@ -417,7 +427,7 @@ export function buildSnapshot(
             tool_call_id: tc.id,
             name: tc.name,
             text: "",
-            args_summary: truncate(args, 512),
+            args_summary: truncate(args, argsCap),
             ts_ms: ts,
           });
         }
@@ -427,7 +437,7 @@ export function buildSnapshot(
           role: "tool",
           tool_call_id: String(tr.toolCallId ?? ""),
           name: String(tr.toolName ?? "tool"),
-          text: truncate(textOf(tr.content), MAX_SNAPSHOT_TEXT),
+          text: truncate(textOf(tr.content), textCap),
           is_error: Boolean(tr.isError),
           ts_ms: ts,
         });
@@ -440,7 +450,7 @@ export function buildSnapshot(
 
   function push(m: HistoryMessage): void {
     total += m.text.length + (m.thinking?.length ?? 0);
-    if (total > MAX_SNAPSHOT_TOTAL) return;
+    if (total > cap) return;
     messages.push(m);
   }
 }
