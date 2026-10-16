@@ -21,8 +21,6 @@ use crate::state::AppState;
 #[folder = "../web/dist"]
 struct Embedded;
 
-const PLACEHOLDER: &str = "<!doctype html><title>pi-hub placeholder</title>";
-
 // ---------------------------------------------------------------- router
 
 pub fn router(state: AppState) -> Router {
@@ -1547,6 +1545,7 @@ async fn h_install_sh(State(st): State<AppState>) -> Response {
 // ---- SPA ----
 
 fn serve_embedded(path: &str) -> Option<Response> {
+    // rust-embed bakes web/dist in at compile time, so index.html always exists.
     let file = Embedded::get(path).or_else(|| Embedded::get("index.html"))?;
     let mime = mime_guess(path);
     Some(
@@ -1576,8 +1575,15 @@ fn st_web_dist() -> Option<String> {
     std::env::var("PI_HUB_WEB_DIST").ok().filter(|d| !d.is_empty())
 }
 
-async fn spa(uri: axum::http::Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
+async fn spa(uri: axum::http::Uri, method: axum::http::Method) -> Response {
+    // Unknown API/WS paths must 404 as JSON. Serving index.html with status 200
+    // for them hides client routing bugs (a POST to a mistyped endpoint looks
+    // like success to the browser).
+    let p = uri.path();
+    if p.starts_with("/api/") || p.starts_with("/ws/") || !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        return ApiError::not_found("not_found").into_response();
+    }
+    let path = p.trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
     // Dev override: serve from an on-disk build directory instead of embed.
     if let Some(dir) = st_web_dist() {
@@ -1588,12 +1594,13 @@ async fn spa(uri: axum::http::Uri) -> Response {
                 .body(Body::from(bytes))
                 .unwrap();
         }
-        let bytes = tokio::fs::read(std::path::Path::new(&dir).join("index.html"))
-            .await
-            .unwrap_or_else(|_| PLACEHOLDER.as_bytes().to_vec());
-        return html(bytes);
+        match tokio::fs::read(std::path::Path::new(&dir).join("index.html")).await {
+            Ok(bytes) => return html(bytes),
+            // No embedded fallback in debug builds either: say so loudly.
+            Err(_) => return ApiError::Other("web_dist_missing".into()).into_response(),
+        }
     }
-    serve_embedded(path).unwrap_or_else(|| html(PLACEHOLDER.as_bytes().to_vec()))
+    serve_embedded(path).unwrap_or_else(|| ApiError::Other("web_dist_missing".into()).into_response())
 }
 
 fn html(bytes: Vec<u8>) -> Response {

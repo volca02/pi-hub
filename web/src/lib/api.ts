@@ -48,7 +48,9 @@ async function request<T>(
 
   let res: Response;
   try {
-    res = await fetch(API + path, {
+    // Accept both "/sessions" (prefixed here) and fully-qualified "/api/v1/..." paths.
+    const url = path.startsWith("/api/") ? path : API + path;
+    res = await fetch(url, {
       method,
       headers,
       body: payload,
