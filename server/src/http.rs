@@ -57,6 +57,7 @@ pub fn router(state: AppState) -> Router {
         .route("/version", get(h_version))
         .route("/install.sh", get(h_install_sh))
         .route("/ext/src/{name}", get(h_ext_src))
+        .route("/ext/manifest", get(h_ext_manifest))
         .route("/agent/ws", get(crate::ws_agent::h_agent_ws))
         .route("/browser/ws", get(crate::ws_browser::h_browser_ws));
 
@@ -170,13 +171,14 @@ pub(crate) struct SessionRow {
     context_max: Option<i64>,
     active_runtime_id: Option<String>,
     archived: i64,
+    busy: i64,
     updated_at: String,
 }
 
 async fn session_row(pool: &sqlx::SqlitePool, id: &str) -> Result<SessionRow, ApiError> {
     sqlx::query_as::<_, SessionRow>(
         "SELECT id, installation_id, owner_user_id, native_id, name, cwd, model, thinking_level,
-                context_used, context_max, active_runtime_id, archived, updated_at
+                context_used, context_max, active_runtime_id, archived, busy, updated_at
            FROM sessions WHERE id = ?1",
     )
     .bind(id)
@@ -266,6 +268,7 @@ pub(crate) async fn session_summary(
         last_event_at: last_event,
         gap,
         pending_commands: pending,
+        busy: row.busy != 0,
     })
 }
 
@@ -1113,7 +1116,7 @@ async fn load_events(
     st: &AppState,
     session_id: &str,
     q: &EventsQuery,
-) -> Result<Vec<EventOut>, ApiError> {
+) -> Result<(Vec<EventOut>, bool), ApiError> {
     let limit = q.limit.unwrap_or(200).clamp(1, 500);
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -1125,18 +1128,61 @@ async fn load_events(
         payload: String,
         created_at: String,
     }
-    let rows = sqlx::query_as::<_, Row>(
-        "SELECT id, session_id, sequence, kind, class, payload, created_at FROM session_events
-          WHERE session_id = ?1 AND (?2 IS NULL OR id < ?2)
+
+    // Window over CONTENT rows (canonical + presence), never raw rows: a busy
+    // session can hold thousands of streaming deltas per message, and paging
+    // through those buries the transcript (last 200 rows = one turn's deltas).
+    // Completed turns carry full text in message.end/tool.end; deltas only add
+    // value for the in-progress tail, which is appended verbatim (bounded).
+    let mut content_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM session_events
+          WHERE session_id = ?1 AND (?2 IS NULL OR id < ?2) AND superseded = 0
+            AND class <> 'intermediate'
           ORDER BY id DESC LIMIT ?3",
     )
     .bind(session_id)
     .bind(q.before)
-    .bind(limit)
+    .bind(limit + 1)
     .fetch_all(&st.pool)
     .await
     .map_err(sqlx_err)?;
-    let mut out: Vec<EventOut> = rows
+    let has_more = content_ids.len() as i64 > limit;
+    content_ids.truncate(limit as usize);
+
+    let mut ids = content_ids.clone();
+    if let Some(&newest) = content_ids.first() {
+        let mut tail: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM session_events
+              WHERE session_id = ?1 AND id > ?2 AND (?3 IS NULL OR id < ?3)
+                AND class = 'intermediate' AND superseded = 0
+              ORDER BY id DESC LIMIT 600",
+        )
+        .bind(session_id)
+        .bind(newest)
+        .bind(q.before)
+        .fetch_all(&st.pool)
+        .await
+        .map_err(sqlx_err)?;
+        ids.append(&mut tail);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, session_id, sequence, kind, class, payload, created_at FROM session_events
+          WHERE id IN ({placeholders}) ORDER BY id ASC"
+    );
+    let mut query = sqlx::query_as::<_, Row>(&sql);
+    for id in &ids {
+        query = query.bind(id);
+    }
+    let rows: Vec<Row> = query.fetch_all(&st.pool).await.map_err(sqlx_err)?;
+
+    let out = rows
         .into_iter()
         .map(|r| EventOut {
             id: r.id,
@@ -1148,8 +1194,7 @@ async fn load_events(
             created_at: r.created_at,
         })
         .collect();
-    out.reverse(); // ascending
-    Ok(out)
+    Ok((out, has_more))
 }
 
 async fn h_session_events(
@@ -1159,9 +1204,10 @@ async fn h_session_events(
     Query(q): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
     session_authorized(&st, &user, &id).await?;
+    let (events, has_more) = load_events(&st, &id, &q).await?;
     Ok(json_resp(
         StatusCode::OK,
-        &json!({ "events": load_events(&st, &id, &q).await? }),
+        &json!({ "events": events, "has_more": has_more }),
     ))
 }
 
@@ -1223,6 +1269,31 @@ async fn h_session_resync(
         Some(n) if n == row.native_id => {}
         Some(_) => return Err(ApiError::conflict("another_session_open")),
         None => return Err(ApiError::conflict("no_open_session")),
+    }
+    // Chain sessions: resync is an explicit ref reset + renegotiation, not a
+    // snapshot request. Rows are superseded (never deleted); the client is
+    // the source of truth and re-pushes the whole branch from base=null.
+    let chain_mode: i64 = sqlx::query_scalar("SELECT chain_mode FROM sessions WHERE id = ?1")
+        .bind(&id)
+        .fetch_one(&st.pool)
+        .await
+        .unwrap_or(0);
+    if chain_mode == 1 {
+        crate::chain::reset_chain(&st, &id)
+            .await
+            .map_err(sqlx_err)?;
+        handle
+            .sender
+            .send(json!({
+                "v": 1,
+                "type": "chain.check",
+                "native_id": row.native_id,
+                "server_tip": null,
+                "force": true,
+            }))
+            .map_err(|_| ApiError::conflict("agent_offline"))?;
+        crate::http::broadcast_session(&st, &id).await;
+        return Ok(json_resp(StatusCode::ACCEPTED, &json!({ "ok": true, "mode": "chain" })));
     }
     handle
         .sender
@@ -1608,6 +1679,18 @@ async fn h_ext_src(axum::extract::Path(name): axum::extract::Path<String>) -> Re
     }
 }
 
+/// Source of truth for which extension files to install. rust-embed enumerates
+/// the baked `extension/src`, so a new module is served and listed automatically
+/// — the installer no longer needs a hardcoded list that silently rots.
+async fn h_ext_manifest() -> Response {
+    let mut files: Vec<String> = ExtSrc::iter()
+        .filter(|f| f.ends_with(".ts"))
+        .map(|f| f.to_string())
+        .collect();
+    files.sort();
+    json_resp(StatusCode::OK, &json!({ "files": files }))
+}
+
 // ---- SPA ----
 
 fn serve_embedded(path: &str) -> Option<Response> {
@@ -1621,6 +1704,7 @@ fn serve_embedded(path: &str) -> Option<Response> {
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
+            .header(header::CACHE_CONTROL, cache_ctrl(served))
             .body(Body::from(asset.data.into_owned()))
             .unwrap(),
     )
@@ -1660,6 +1744,7 @@ async fn spa(uri: axum::http::Uri, method: axum::http::Method) -> Response {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime_guess(path))
+                .header(header::CACHE_CONTROL, cache_ctrl(path))
                 .body(Body::from(bytes))
                 .unwrap();
         }
@@ -1676,8 +1761,20 @@ fn html(bytes: Vec<u8>) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from(bytes))
         .unwrap()
+}
+
+/// vite content-hashes everything under assets/, so those are immutable; the
+/// shell (index.html / SPA fallback) must revalidate or phones keep serving
+/// stale apps from cache after a deploy.
+fn cache_ctrl(path: &str) -> &'static str {
+    if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
 }
 
 #[cfg(test)]
@@ -1697,6 +1794,7 @@ mod spa_fallback_tests {
     async fn ext_call(uri: &str) -> Response {
         Router::new()
             .route("/ext/src/{name}", get(h_ext_src))
+            .route("/ext/manifest", get(h_ext_manifest))
             .oneshot(Request::builder().method(Method::GET).uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
@@ -1706,6 +1804,18 @@ mod spa_fallback_tests {
     async fn ext_source_is_served() {
         let res = ext_call("http://x/ext/src/index.ts").await;
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ext_manifest_lists_embedded_modules() {
+        // regression: installer shipped without chain.ts -> pi failed to load
+        let res = ext_call("http://x/ext/manifest").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let files: Vec<&str> = v["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap()).collect();
+        assert!(files.contains(&"chain.ts"), "manifest missing chain.ts: {files:?}");
+        assert!(files.contains(&"index.ts"));
     }
 
     #[tokio::test]
@@ -1753,5 +1863,66 @@ mod spa_fallback_tests {
             .get(header::CONTENT_TYPE)
             .map(|v| v.to_str().unwrap_or("").starts_with("text/html"))
             .unwrap_or(false));
+    }
+}
+
+#[cfg(test)]
+mod event_window_tests {
+    use super::*;
+
+    async fn seeded() -> (crate::state::AppState, String) {
+        let dir = std::env::temp_dir().join(format!("pihub-ev-{}", crate::db::new_id("")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::Config {
+            database_url: format!("sqlite://{}?mode=rwc", dir.join("t.db").display()),
+            max_conn: 1,
+            ..Default::default()
+        };
+        let st = crate::state::AppState::build(cfg).await.unwrap();
+        sqlx::query("INSERT INTO users (id, username, email, password_hash, role) VALUES (1,'u','u@e','x','admin')")
+            .execute(&st.pool).await.unwrap();
+        sqlx::query("INSERT INTO installations (id, user_id) VALUES ('inst_a',1)")
+            .execute(&st.pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions (id, installation_id, owner_user_id, native_id) VALUES ('ss_a','inst_a',1,'n')")
+            .execute(&st.pool).await.unwrap();
+        for i in 0..5i64 {
+            sqlx::query("INSERT INTO session_events (session_id, runtime_id, sequence, kind, class, payload) VALUES ('ss_a','rt_1',?1,'message.end','canonical','{}')")
+                .bind(i).execute(&st.pool).await.unwrap();
+        }
+        // 1000 streaming deltas after the last content row (one busy turn)
+        for i in 0..1000i64 {
+            sqlx::query("INSERT INTO session_events (session_id, runtime_id, sequence, kind, class, payload) VALUES ('ss_a','rt_2',?1,'message.delta','intermediate','{}')")
+                .bind(1000 + i).execute(&st.pool).await.unwrap();
+        }
+        (st, "ss_a".to_string())
+    }
+
+    #[tokio::test]
+    async fn window_pages_content_not_deltas() {
+        let (st, ss) = seeded().await;
+        let q = EventsQuery { limit: Some(3), before: None };
+        let (ev, has_more) = load_events(&st, &ss, &q).await.unwrap();
+        let canon = ev.iter().filter(|e| e.class == "canonical").count();
+        let inter = ev.iter().filter(|e| e.class == "intermediate").count();
+        assert_eq!(canon, 3, "content window is limit content rows");
+        assert_eq!(inter, 600, "in-progress delta tail included, bounded");
+        assert!(has_more);
+        assert_eq!(ev.first().unwrap().class, "canonical"); // ascending order kept
+        // older pages: pure content, correct cursor semantics
+        let oldest = ev.iter().find(|e| e.class == "canonical").unwrap().id;
+        let q2 = EventsQuery { limit: Some(2), before: Some(oldest) };
+        let (ev2, has_more2) = load_events(&st, &ss, &q2).await.unwrap();
+        assert_eq!(ev2.len(), 2);
+        assert!(!has_more2, "two content rows remain below cursor");
+    }
+
+    #[tokio::test]
+    async fn superseded_rows_excluded() {
+        let (st, ss) = seeded().await;
+        sqlx::query("UPDATE session_events SET superseded = 1 WHERE class = 'canonical' AND id = (SELECT MIN(id) FROM session_events WHERE class='canonical')")
+            .execute(&st.pool).await.unwrap();
+        let q = EventsQuery { limit: Some(10), before: None };
+        let (ev, _) = load_events(&st, &ss, &q).await.unwrap();
+        assert_eq!(ev.iter().filter(|e| e.class == "canonical").count(), 4);
     }
 }

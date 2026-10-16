@@ -125,7 +125,16 @@ else
     SRC_PKG=""
 fi
 
-FILES="index.ts config.ts protocol.ts outbox.ts connection.ts lifecycle.ts events.ts dispatch.ts status.ts doctor.ts setup.ts pi-shim.d.ts"
+FILES="index.ts config.ts protocol.ts outbox.ts chain.ts connection.ts lifecycle.ts events.ts dispatch.ts status.ts doctor.ts setup.ts pi-shim.d.ts"
+
+# When downloading from the hub, prefer its manifest: the server enumerates the
+# files it actually embeds, so a module added after this script shipped is still
+# installed. The list above is only the fallback (and the source-dir path).
+if [ -z "${SRC_DIR:-}" ] && [ -n "${SRC_URL:-}" ]; then
+    MAN=$(curl -fsSL "${SRC_URL%/src}/manifest" 2>/dev/null || true)
+    LIST=$(printf '%s' "$MAN" | tr -d ' \n' | sed -n 's/.*"files":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' ' ')
+    [ -n "$LIST" ] && FILES=$LIST
+fi
 
 # --- atomic helpers -----------------------------------------------------------
 TMP_ROOT=$(mktemp -d) || die "mktemp failed"
