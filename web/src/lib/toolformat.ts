@@ -240,3 +240,56 @@ export function presentTool(name: string, args: string, output: string): ToolPre
     preview: lastLine(output),
   };
 }
+
+/* --- subagent progress (pi's Agent tool streams a full state blob per tick,
+ * both as tool.update text and as the final tool result) --- */
+export interface AgentProgress {
+  title: string;
+  cmd: string;
+  preview: string;
+  body: string;
+  status: string;
+}
+
+const fmtDur = (ms: unknown): string => {
+  if (typeof ms !== "number") return "";
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+};
+
+export function presentAgentProgress(blob: string | undefined | null): AgentProgress | null {
+  if (!blob || !blob.trimStart().startsWith("{")) return null;
+  let o: Record<string, unknown>;
+  try {
+    o = JSON.parse(blob) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const d = o.details as Record<string, unknown> | undefined;
+  if (!d || typeof d.subagentType !== "string") return null;
+  const name = String(d.displayName ?? d.subagentType);
+  const desc = typeof d.description === "string" ? d.description : "";
+  const parts: string[] = [];
+  if (typeof d.toolUses === "number") parts.push(`${d.toolUses} tools`);
+  if (typeof d.turnCount === "number" && typeof d.maxTurns === "number")
+    parts.push(`turn ${d.turnCount}/${d.maxTurns}`);
+  if (typeof d.tokens === "string") parts.push(d.tokens);
+  const dur = fmtDur(d.durationMs);
+  if (dur) parts.push(dur);
+  const activity = typeof d.activity === "string" ? d.activity.replace(/\.{2,}$/, "") : "";
+  const status = String(d.status ?? "");
+  const tags = Array.isArray(d.tags) ? (d.tags as unknown[]).map(String) : [];
+  const content = Array.isArray(o.content)
+    ? (o.content as { type?: string; text?: string }[])
+        .filter((b) => b?.type === "text" && b.text)
+        .map((b) => b.text as string)
+        .join("\n")
+    : "";
+  return {
+    title: `agent ${name}${desc ? `: ${desc}` : ""}`,
+    cmd: `${d.subagentType}${typeof d.modelName === "string" ? ` · ${d.modelName}` : ""}${tags.length ? ` · ${tags.join(", ")}` : ""}`,
+    preview: `${parts.join(" · ")}${parts.length && activity ? " · " : ""}${activity || status}`,
+    body: content,
+    status,
+  };
+}

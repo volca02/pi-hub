@@ -340,20 +340,52 @@ pub async fn ingest_event(
 
     // Durable insert first: ack is only ever sent after a commit.
     // Only genuinely new rows are fanned out and counted as an update.
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO session_events (session_id, runtime_id, sequence, kind, class, payload)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )
-    .bind(&session_id)
-    .bind(runtime_id)
-    .bind(frame.seq)
-    .bind(&kind)
-    .bind(class.as_str())
-    .bind(payload.to_string())
-    .execute(pool)
-    .await?
-        .rows_affected()
-        > 0;
+    let message_id = frame.event.get("message_id").and_then(|v| v.as_str()).map(String::from);
+    let tool_call_id = frame.event.get("tool_call_id").and_then(|v| v.as_str()).map(String::from);
+    // tool.update is progress state, not history: rewrite one row per
+    // (session, runtime, tool call) in place. Agent tools fire ~12 updates/s;
+    // appending them wrote tens of thousands of dead rows per subagent run.
+    let mut inserted = false;
+    let mut coalesced = false;
+    if kind == "tool.update" {
+        if let Some(tc) = &tool_call_id {
+            let r = sqlx::query(
+                "UPDATE session_events SET sequence = ?1, payload = ?2, created_at = ?3
+                  WHERE session_id = ?4 AND runtime_id = ?5 AND kind = 'tool.update' AND tool_call_id = ?6",
+            )
+            .bind(frame.seq)
+            .bind(payload.to_string())
+            .bind(now_ts())
+            .bind(&session_id)
+            .bind(runtime_id)
+            .bind(tc)
+            .execute(pool)
+            .await?;
+            if r.rows_affected() > 0 {
+                inserted = true;
+                coalesced = true;
+            }
+        }
+    }
+    if !coalesced {
+        inserted = sqlx::query(
+            "INSERT OR IGNORE INTO session_events
+               (session_id, runtime_id, sequence, kind, class, payload, message_id, tool_call_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&session_id)
+        .bind(runtime_id)
+        .bind(frame.seq)
+        .bind(&kind)
+        .bind(class.as_str())
+        .bind(payload.to_string())
+        .bind(&message_id)
+        .bind(&tool_call_id)
+        .execute(pool)
+        .await?
+            .rows_affected()
+            > 0;
+    }
 
     let out = cursor::ingest(&CursorInput::new(base, frame.seq, gap_from, has_gap, &above));
     // Every event is answered so the extension can retire it from the outbox;
@@ -859,23 +891,51 @@ pub async fn ingest_event_chain(
 
     let message_id = payload.get("message_id").and_then(|v| v.as_str()).map(String::from);
     let tool_call_id = payload.get("tool_call_id").and_then(|v| v.as_str()).map(String::from);
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO session_events
-           (session_id, runtime_id, sequence, kind, class, payload, message_id, tool_call_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )
-    .bind(&session_id)
-    .bind(runtime_id)
-    .bind(frame.seq)
-    .bind(&kind)
-    .bind(class.as_str())
-    .bind(payload.to_string())
-    .bind(&message_id)
-    .bind(&tool_call_id)
-    .execute(pool)
-    .await?
-        .rows_affected()
-        > 0;
+    // tool.update is progress state, not history: one row per (session,
+    // runtime, tool call), rewritten in place (enforced by a partial unique
+    // index). Agent tools fire ~12 updates/s; appending them wrote tens of
+    // thousands of dead rows per subagent run.
+    let mut inserted = false;
+    let mut coalesced = false;
+    if kind == "tool.update" {
+        if let Some(tc) = &tool_call_id {
+            let r = sqlx::query(
+                "UPDATE session_events SET sequence = ?1, payload = ?2, created_at = ?3
+                  WHERE session_id = ?4 AND runtime_id = ?5 AND kind = 'tool.update' AND tool_call_id = ?6",
+            )
+            .bind(frame.seq)
+            .bind(payload.to_string())
+            .bind(now_ts())
+            .bind(&session_id)
+            .bind(runtime_id)
+            .bind(tc)
+            .execute(pool)
+            .await?;
+            if r.rows_affected() > 0 {
+                inserted = true;
+                coalesced = true;
+            }
+        }
+    }
+    if !coalesced {
+        inserted = sqlx::query(
+            "INSERT OR IGNORE INTO session_events
+               (session_id, runtime_id, sequence, kind, class, payload, message_id, tool_call_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&session_id)
+        .bind(runtime_id)
+        .bind(frame.seq)
+        .bind(&kind)
+        .bind(class.as_str())
+        .bind(payload.to_string())
+        .bind(&message_id)
+        .bind(&tool_call_id)
+        .execute(pool)
+        .await?
+            .rows_affected()
+            > 0;
+    }
 
     if inserted {
         fanout_event(st, &session_id, runtime_id, frame.seq, &kind, class, &payload).await;
@@ -1031,6 +1091,66 @@ mod snapshot_tests {
             .unwrap();
         assert_eq!(archived, 0, "agent activity must re-pop an erased session");
         assert_eq!(canonical_texts(&st).await, ["first".to_string(), "second".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn tool_updates_coalesce_to_one_row_per_call() {
+        let st = state().await;
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev(
+                "rt_a",
+                5,
+                json!({"kind":"tool.start","class":"canonical","tool_call_id":"tc_a","name":"Agent","args":"{}"}),
+            ),
+        )
+        .await
+        .unwrap();
+        for seq in 6..9 {
+            ingest_event(
+                &st,
+                "inst_a",
+                1,
+                "rt_a",
+                &ev(
+                    "rt_a",
+                    seq,
+                    json!({"kind":"tool.update","class":"intermediate","tool_call_id":"tc_a","name":"Agent","text":"tick"}),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let (rows, last_seq): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(sequence) FROM session_events WHERE kind = 'tool.update' AND tool_call_id = 'tc_a'",
+        )
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1, "progress ticks must not accumulate rows");
+        assert_eq!(last_seq, 8, "row carries the latest tick");
+        // a different tool call keeps its own row
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &ev(
+                "rt_a",
+                9,
+                json!({"kind":"tool.update","class":"intermediate","tool_call_id":"tc_b","name":"Agent","text":"other"}),
+            ),
+        )
+        .await
+        .unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE kind = 'tool.update'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 2);
     }
 
     #[tokio::test]

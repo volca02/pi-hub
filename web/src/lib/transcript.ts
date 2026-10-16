@@ -217,8 +217,10 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       if (prev) {
         items[items.indexOf(prev)] = {
           ...prev,
-          events: prev.events.concat(ev),
-          updates: prev.updates!.concat(typeof up.text === "string" ? up.text : ""),
+          events: prev.events.concat(ev).slice(-100),
+          // progress is latest-wins: agent tools stream a full state blob per
+          // tick; keeping every one just re-renders the same wall
+          updates: [typeof up.text === "string" ? up.text : ""],
         };
       } else {
         items.push({

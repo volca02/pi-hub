@@ -357,6 +357,9 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     }),
   );
 
+  // per-toolCallId last-seen update text (spinner/duration noise suppressor)
+  const lastToolUpdateNorm = new Map<string, string>();
+
   pi.on(
     "tool_execution_update",
     safe("tool_execution_update", (event) => {
@@ -366,8 +369,19 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       } catch {
         text = "";
       }
+      const id = String(event.toolCallId ?? "");
+      // Agent/subagent tools re-emit their whole progress blob every spinner
+      // tick (~12/s). Spinner frame and elapsed time are not content: if those
+      // are the only changes, the UI has nothing new — drop it at the source.
+      const norm = text.replace(/"spinnerFrame":\s*\d+/g, "").replace(/"durationMs":\s*\d+/g, "");
+      if (lastToolUpdateNorm.get(id) === norm) return;
+      lastToolUpdateNorm.set(id, norm);
+      if (lastToolUpdateNorm.size > 64) {
+        const oldest = lastToolUpdateNorm.keys().next().value as string | undefined;
+        if (oldest !== undefined) lastToolUpdateNorm.delete(oldest);
+      }
       lc.enqueue("tool.update", {
-        tool_call_id: String(event.toolCallId ?? ""),
+        tool_call_id: id,
         name: String(event.toolName ?? "tool"),
         text: truncate(text, 4096),
       });
@@ -377,6 +391,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
   pi.on(
     "tool_execution_end",
     safe("tool_execution_end", (event) => {
+      lastToolUpdateNorm.delete(String(event.toolCallId ?? ""));
       let output = "";
       try {
         output = typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");

@@ -7,7 +7,7 @@ import type { Command, EventRow, SessionSummary } from "../types";
 import { Badge, Button, Collapsible, CopyButton, Icon, Spinner, cx } from "./ui";
 import { fmtTime, relTime, sessionLabel } from "../lib/util";
 import { highlight, looksLikeDiff } from "../lib/hl";
-import { presentTool } from "../lib/toolformat";
+import { presentAgentProgress, presentTool, type ToolPresentation } from "../lib/toolformat";
 import { DiffView } from "./DiffView";
 
 const PAGE = 200;
@@ -448,10 +448,24 @@ function MessageItem({ item }: { item: TranscriptItem }) {
 function ToolItem({ item }: { item: TranscriptItem }) {
   const updates = item.updates ?? [];
   const output = [updates.join("\n"), item.output ?? ""].filter(Boolean).join("\n");
-  const pres = useMemo(
+  const base = useMemo(
     () => presentTool(item.name ?? "", item.args ?? "", output),
     [item.name, item.args, output],
   );
+  /* agent/subagent progress blobs are state objects: render a live status
+     line + final report, never the raw JSON wall */
+  const ag =
+    presentAgentProgress(updates.length ? updates[updates.length - 1] : undefined) ??
+    (item.toolDone ? presentAgentProgress(item.output) : null);
+  const pres: ToolPresentation = ag
+    ? {
+        title: ag.title,
+        cmd: ag.cmd,
+        bodyKind: "text",
+        body: ag.body,
+        preview: ag.preview,
+      }
+    : base;
   return (
     <div
       className={cx(
