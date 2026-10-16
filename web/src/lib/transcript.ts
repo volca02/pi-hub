@@ -18,7 +18,7 @@ export interface TranscriptItem {
   seq: number;
   ts: string;
   /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
-  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "error";
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "user.queued" | "error";
   /* message */
   messageId?: string;
   role?: string;
@@ -167,6 +167,18 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       } else {
         items.push(it);
       }
+      if (it.role === "user") {
+        // The queued chip this echo replaces leaves the transcript (FIFO by
+        // text match; identical texts consume the oldest).
+        const text = transcriptText(it);
+        const idx = items.findIndex(
+          (x) =>
+            x.kind === "user.queued" &&
+            typeof x.payload?.text === "string" &&
+            String(x.payload.text).slice(0, 200) === text.slice(0, 200),
+        );
+        if (idx >= 0) items.splice(idx, 1);
+      }
       break;
     }
     case "tool.start": {
@@ -226,6 +238,10 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     }
     case "session.compact": {
       items.push({ ...newItem(ev, "session.compact"), payload: p });
+      break;
+    }
+    case "user.queued": {
+      items.push({ ...newItem(ev, "user.queued"), payload: p });
       break;
     }
     case "history.snapshot": {

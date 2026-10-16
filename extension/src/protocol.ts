@@ -106,7 +106,8 @@ export type EventKind =
   | "session.meta"
   | "history.snapshot"
   | "history.gap"
-  | "session.compact";
+  | "session.compact"
+  | "user.queued";
 
 /** Class of each event kind, per the contract. */
 export function classOf(kind: EventKind): EventClass {
@@ -118,6 +119,7 @@ export function classOf(kind: EventKind): EventClass {
     case "history.snapshot":
     case "history.gap":
     case "session.compact":
+    case "user.queued":
       return "canonical";
     case "message.start":
     case "message.delta":

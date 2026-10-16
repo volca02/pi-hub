@@ -204,6 +204,18 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
           <div className="h-px flex-1 bg-violet-500/30" />
         </div>
       );
+    case "user.queued": {
+      const t = typeof item.payload?.text === "string" ? (item.payload.text as string) : "";
+      const mode = item.payload?.mode === "steer" ? "steer pending" : "queued";
+      return (
+        <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
+          <span className="meta text-indigo-500 dark:text-indigo-400">
+            ⏳ {mode} · waiting for pi · {fmtTime(item.ts)}
+          </span>
+          <p className="msg mt-0.5 line-clamp-3 text-zinc-600 dark:text-zinc-400">{t}</p>
+        </div>
+      );
+    }
     case "error":
       return (
         <div className="mono rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400">

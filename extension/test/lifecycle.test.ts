@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dispatch } from "../src/dispatch.ts";
 import { Lifecycle } from "../src/lifecycle.ts";
+import { registerEventHandlers } from "../src/events.ts";
 import { StatusStore } from "../src/status.ts";
 import type { ExtensionAPIT, ExtensionContextT } from "../src/pi-shim.js";
 import type { CommandExecuteFrame } from "../src/protocol.ts";
@@ -123,4 +124,34 @@ test("disabled lifecycle refuses to restart", () => {
   expect(status.resolve()).toBe("disabled");
   lc.reconnect(null); // must not throw even with no config
   expect(status.resolve()).toBe("disabled");
+});
+
+test("queued follow-ups sync as user.queued; idle and hub input do not", () => {
+  const status = new StatusStore("s");
+  const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0 });
+  const handlers = new Map<string, (e: any, c: any) => unknown>();
+  const pi = {
+    on: (name: string, h: any) => {
+      handlers.set(name, h);
+      return () => {};
+    },
+    registerCommand: () => {},
+    sendUserMessage: () => {},
+    getThinkingLevel: () => "medium",
+    setThinkingLevel: () => {},
+    getSessionName: () => undefined,
+    events: {},
+  } as unknown as ExtensionAPIT;
+  lc.onSessionStart(pi, fakeCtx("sess_q"));
+  registerEventHandlers(pi, lc);
+  const fire = (e: any) => (handlers.get("input") as any)(e, fakeCtx("sess_q"));
+
+  fire({ type: "input", text: "and then refactor", source: "interactive", streamingBehavior: "followUp" });
+  fire({ type: "input", text: "steer left", source: "interactive", streamingBehavior: "steer" });
+  fire({ type: "input", text: "idle direct", source: "interactive" }); // delivered now: message events cover it
+  fire({ type: "input", text: "from hub", source: "extension", streamingBehavior: "followUp" }); // hub echo
+
+  const queued = lc.outbox.snapshot().events.filter((e) => e.kind === "user.queued");
+  expect(queued.map((e) => e.payload?.mode)).toEqual(["followUp", "steer"]);
+  expect(queued[0]?.payload?.text).toBe("and then refactor");
 });

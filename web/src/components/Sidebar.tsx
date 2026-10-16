@@ -184,9 +184,13 @@ export default function Sidebar({
             </header>
 
             {g.list.map((inst) => {
-              // Connected runtimes only: historical runtime rows (rt_...) of
-              // dead processes are server bookkeeping, not something to show.
-              const runtimes = (inst.runtimes ?? []).filter((r) => r.connected);
+              // Connected runtimes plus recently-seen ones (30 min): rows for
+              // a laptop's pi processes that quit a moment ago must not blink
+              // away; older history stays out of sight but in the DB.
+              const RECENT_MS = 30 * 60_000;
+              const recentlySeen = (iso?: string | null) =>
+                !!iso && Date.now() - Date.parse(iso) < RECENT_MS;
+              const runtimes = (inst.runtimes ?? []).filter((r) => r.connected || recentlySeen(r.last_heartbeat_at));
               const sessionsFor = (byInstall.get(inst.id) ?? []).filter(match);
               return (
                 <div key={inst.id} className="mb-1">

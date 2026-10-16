@@ -210,6 +210,20 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
   );
 
   pi.on(
+    "input",
+    safe("input", (event) => {
+      // Queued follow-ups / steers are visible only inside pi's TUI unless
+      // synced: `input` fires at submit time, before pi decides to queue.
+      // streamingBehavior undefined means pi was idle and delivers now - the
+      // regular message events cover that case; skip it to avoid echo.
+      const e = event as { text?: string; source?: string; streamingBehavior?: string };
+      if (e.source !== "interactive") return;
+      if (e.streamingBehavior !== "followUp" && e.streamingBehavior !== "steer") return;
+      lc.enqueue("user.queued", { text: (e.text ?? "").slice(0, 4000), mode: e.streamingBehavior });
+    }),
+  );
+
+  pi.on(
     "agent_start",
     safe("agent_start", (_event, ctx) => {
       lc.captureContext(ctx);
