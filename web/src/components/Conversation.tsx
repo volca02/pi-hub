@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
 import { buildTranscript, transcriptText } from "../lib/transcript";
+import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
 import type { EventRow, SessionSummary } from "../types";
 import { Badge, Button, Collapsible, CopyButton, Spinner, cx } from "./ui";
@@ -258,17 +259,24 @@ function MessageItem({ item }: { item: TranscriptItem }) {
           summary={<span className="meta">thinking ({thinking.reduce((n, b) => n + b.text.length, 0)} chars)</span>}
         >
           {thinking.map((b, i) => (
-            <pre key={i} className="msg max-h-80 overflow-auto whitespace-pre-wrap text-[12px] text-zinc-500 dark:text-zinc-400">
+            <pre key={i} className="mono max-h-80 overflow-auto whitespace-pre-wrap text-[12px] text-zinc-500 dark:text-zinc-400">
               {b.text}
             </pre>
           ))}
         </Collapsible>
       ) : null}
 
-      <p className="msg">
-        {text}
-        {streaming ? <span className="ml-0.5 inline-block animate-pulse">▋</span> : null}
-      </p>
+      {isUser ? (
+        <p className="msg">
+          {text}
+          {streaming ? <span className="ml-0.5 inline-block animate-pulse">▋</span> : null}
+        </p>
+      ) : (
+        <div>
+          <Markdown text={text} />
+          {streaming ? <span className="ml-0.5 inline-block animate-pulse">▋</span> : null}
+        </div>
+      )}
     </article>
   );
 }

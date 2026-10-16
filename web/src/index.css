@@ -48,6 +48,18 @@ pre,
   overflow-wrap: anywhere;
 }
 
+/* rendered-markdown replies: monospace, agent-output density */
+.md {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.md p,
+.md li {
+  white-space: pre-wrap;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
