@@ -21,6 +21,7 @@ export default function Login({
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [info, setInfo] = useState<string | null>(null);
 
   async function bootstrap() {
     setBusy(true);
@@ -30,11 +31,12 @@ export default function Login({
       await api.login({ identifier: username, password });
       onDone();
     } catch (e) {
-      // 409 already_initialized → swap to the login form automatically.
+      // 409 already_initialized → swap to the login form with an explanation.
       const code = e instanceof ApiError ? e.code : errMsg(e);
       if (code === "already_initialized") {
         setMode("login");
         setError(null);
+        setInfo("An administrator account already exists — sign in below. Ask an admin to create additional users on the Admin page.");
       } else {
         setError(errMsg(e));
       }
@@ -85,6 +87,7 @@ export default function Login({
           <Input
             label="Password"
             type="password"
+            hint="at least 10 characters"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />
@@ -113,11 +116,17 @@ export default function Login({
             onChange={(e) => setPassword(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && login()}
           />
-          <button className="text-xs underline" onClick={() => setMode("init")}>
-            First run: create admin account
-          </button>
+          {firstRun && (
+            <button className="text-xs underline" onClick={() => setMode("init")}>
+              First run: create admin account
+            </button>
+          )}
         </>
       )}
+
+      {info && !error ? (
+        <p className="rounded bg-sky-500/10 px-2 py-1.5 text-xs text-sky-700 dark:text-sky-300">{info}</p>
+      ) : null}
 
       {error ? (
         <p role="alert" className="rounded bg-red-500/10 px-2 py-1.5 text-xs text-red-600 dark:text-red-400">

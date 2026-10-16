@@ -40,6 +40,7 @@ const BAD_REQUEST_CODES: &[&str] = &[
     "bad_payload",
     "unknown_kind",
     "invalid_username_or_password",
+    "invalid_username",
     "invalid_email",
     "invalid_role",
     "invalid_password",
@@ -90,6 +91,10 @@ impl ApiError {
         let code = msg.into();
         let message = code.clone();
         ApiError::BadRequest(code, message)
+    }
+    /// Rejection with a distinct machine code and a human-readable message.
+    pub fn bad_request_msg(code: impl Into<String>, message: impl Into<String>) -> Self {
+        ApiError::BadRequest(code.into(), message.into())
     }
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         let code = msg.into();

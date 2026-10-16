@@ -76,9 +76,9 @@ export function Button({
 
 /* --------------------------------- Input -------------------------------- */
 
-type InputProps = InputHTMLAttributes<HTMLInputElement> & { label?: string };
+type InputProps = InputHTMLAttributes<HTMLInputElement> & { label?: string; hint?: string };
 
-export function Input({ label, className, id, ...rest }: InputProps) {
+export function Input({ label, hint, className, id, ...rest }: InputProps) {
   const gid = id ?? (label ? `f-${label.replace(/\W+/g, "-").toLowerCase()}` : undefined);
   const input = (
     <input
@@ -96,6 +96,7 @@ export function Input({ label, className, id, ...rest }: InputProps) {
     <label className="block space-y-1" htmlFor={gid}>
       <span className="meta">{label}</span>
       {input}
+      {hint ? <span className="block text-[11px] text-zinc-500">{hint}</span> : null}
     </label>
   ) : (
     input

@@ -37,7 +37,7 @@ DB schema: `server/migrations/001_init.sql`. IDs: `inst_`/`ss_`/`cmd_` = prefix 
 | POST /commands/{id}/move | owner | `{position:int}` reorder among pending → command |
 | GET /healthz | none | 200 `ok` (process up) |
 | GET /readyz | none | 200 when DB ping OK else 503 |
-| GET /version | none | `{version}` |
+| GET /version | none | `{version, initialized}` — `initialized:false` ⇒ UI shows first-run admin bootstrap |
 
 `user` = `{id,username,email,role,disabled,created_at}`
 `token_record` = `{id,installation_id,label,created_at,expires_at,last_seen_at,revoked_at}`

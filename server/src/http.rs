@@ -458,8 +458,17 @@ async fn h_init(
     if any > 0 {
         return Err(ApiError::conflict("already_initialized"));
     }
-    if !valid_username(&body.username) || !valid_password(&body.password) {
-        return Err(ApiError::bad_request("invalid_username_or_password"));
+    if !valid_username(&body.username) {
+        return Err(ApiError::bad_request_msg(
+            "invalid_username",
+            "username must be 1-64 chars: letters, digits, . _ -",
+        ));
+    }
+    if !valid_password(&body.password) {
+        return Err(ApiError::bad_request_msg(
+            "invalid_password",
+            "password must be at least 10 characters",
+        ));
     }
     if !valid_email(&body.email) {
         return Err(ApiError::bad_request("invalid_email"));
@@ -665,8 +674,17 @@ async fn h_users_create(
     if !crate::auth::is_admin(&user.role) {
         return Err(ApiError::forbidden("forbidden"));
     }
-    if !valid_username(&body.username) || !valid_password(&body.password) {
-        return Err(ApiError::bad_request("invalid_username_or_password"));
+    if !valid_username(&body.username) {
+        return Err(ApiError::bad_request_msg(
+            "invalid_username",
+            "username must be 1-64 chars: letters, digits, . _ -",
+        ));
+    }
+    if !valid_password(&body.password) {
+        return Err(ApiError::bad_request_msg(
+            "invalid_password",
+            "password must be at least 10 characters",
+        ));
     }
     if !valid_email(&body.email) {
         return Err(ApiError::bad_request("invalid_email"));
@@ -720,7 +738,10 @@ async fn h_users_patch(
     let target = get_user(&st.pool, id).await?;
     if let Some(pw) = &body.password {
         if !valid_password(pw) {
-            return Err(ApiError::bad_request("invalid_password"));
+            return Err(ApiError::bad_request_msg(
+                "invalid_password",
+                "password must be at least 10 characters",
+            ));
         }
         let hash = crate::auth::hash_password(pw)?;
         sqlx::query("UPDATE users SET password_hash = ?1 WHERE id = ?2")
@@ -1492,8 +1513,15 @@ async fn h_readyz(State(st): State<AppState>) -> Response {
     }
 }
 
-async fn h_version() -> Response {
-    json_resp(StatusCode::OK, &json!({ "version": crate::config::VERSION }))
+async fn h_version(State(st): State<AppState>) -> Response {
+    let any: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&st.pool)
+        .await
+        .unwrap_or(-1);
+    json_resp(
+        StatusCode::OK,
+        &json!({ "version": crate::config::VERSION, "initialized": any > 0 }),
+    )
 }
 
 /// Content of `GET /api/v1/install.sh`: explicit env override, then the repo

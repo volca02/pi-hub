@@ -26,7 +26,7 @@ export default function App() {
     setPhase((p) => (p === "anonymous" ? p : "anonymous"));
   }, []);
 
-  /* probe: 401 on /me → login; also detect a pristine server for bootstrap */
+  /* probe: 401 on /me → login; /version.initialized decides bootstrap vs login */
   useEffect(() => {
     if (phase !== "checking") return;
     let alive = true;
@@ -35,10 +35,12 @@ export default function App() {
         const res = await fetch("/api/v1/me", { credentials: "include" });
         if (!alive) return;
         if (res.status === 401) {
-          const users = await fetch("/api/v1/users", { credentials: "include" });
+          // Only offer account creation when the server truly has no users yet.
+          const v: { initialized?: boolean } = await fetch("/api/v1/version", { credentials: "include" })
+            .then((r) => (r.ok ? r.json() : {}))
+            .catch(() => ({}));
           if (!alive) return;
-          // A pristine server answers 401 for /me and has no usable /users list.
-          setFirstRun(users.status === 401 || users.status === 404);
+          setFirstRun(v.initialized === false);
           setPhase("anonymous");
         } else if (res.ok) {
           setPhase("authed");

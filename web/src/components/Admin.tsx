@@ -178,6 +178,7 @@ export default function Admin() {
         <Input
           label="Password"
           type="password"
+          hint="at least 10 characters"
           value={form.password}
           onChange={(e) => setForm({ ...form, password: e.target.value })}
         />
