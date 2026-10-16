@@ -48,7 +48,8 @@ export function Button({
     "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md font-medium transition-colors " +
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 " +
     "disabled:cursor-not-allowed disabled:opacity-40";
-  const sizes = size === "sm" ? "h-7 px-2 text-xs" : "h-9 px-3 text-sm";
+  const sizes =
+    size === "sm" ? "h-6 px-1.5 text-[11px]" : "h-8 px-2.5 text-[13px] sm:h-9 sm:px-3 sm:text-sm";
   const variants: Record<string, string> = {
     primary: "bg-indigo-600 text-white hover:bg-indigo-500 disabled:hover:bg-indigo-600",
     danger: "bg-red-600/90 text-white hover:bg-red-500",

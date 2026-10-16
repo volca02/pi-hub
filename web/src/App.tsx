@@ -135,15 +135,20 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
   );
 
   return (
-    <div className="flex h-full flex-col">
-      <header className="flex shrink-0 items-center gap-2 border-b border-zinc-200 bg-white px-3 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
-        <span className="mono text-sm font-semibold tracking-tight">Pi Hub</span>
-        <nav className="ml-2 flex items-center gap-1">{nav}</nav>
-        <div className="ml-auto flex items-center gap-2">
+    <div className="flex h-full min-w-0 flex-col overflow-x-clip">
+      <header className="flex shrink-0 items-center gap-1 border-b border-zinc-200 bg-white px-2 py-1.5 sm:gap-2 sm:px-3 dark:border-zinc-800 dark:bg-zinc-900">
+        <span className="mono shrink-0 text-sm font-semibold tracking-tight">Pi Hub</span>
+        {/* Swipe-scrollable on narrow screens: nav never squeezes the rest
+            of the bar away (finger scrolling for the bar itself). */}
+        <nav className="flex min-w-0 items-center gap-0.5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] sm:ml-1 sm:gap-1">
+          {nav}
+        </nav>
+        <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
           <Badge tone={wsConnected ? "green" : "amber"}>
-            <Dot live={wsConnected} /> {wsConnected ? "live" : "reconnecting"}
+            <Dot live={wsConnected} />
+            <span className="hidden sm:inline">{wsConnected ? "live" : "reconnecting"}</span>
           </Badge>
-          <span className="meta hidden sm:inline">{hub?.user.username}</span>
+          <span className="meta hidden md:inline">{hub?.user.username}</span>
           <Button
             size="sm"
             variant="ghost"
@@ -152,8 +157,9 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
           >
             {theme === "dark" ? "☀" : "☾"}
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => hub?.logout()}>
-            Sign out
+          <Button size="sm" variant="ghost" onClick={() => hub?.logout()} tooltip="Sign out">
+            <span className="hidden sm:inline">Sign out</span>
+            <span aria-hidden className="sm:hidden">⏻</span>
           </Button>
         </div>
       </header>
@@ -170,7 +176,7 @@ function NavItem({ to, active, label }: { to: string; active: boolean; label: st
     <a
       href={`#${to}`}
       className={cx(
-        "rounded px-2 py-1 text-[13px] font-medium",
+        "shrink-0 rounded px-1.5 py-1 text-xs font-medium sm:px-2 sm:py-1 sm:text-[13px]",
         active
           ? "bg-zinc-200/80 text-zinc-900 dark:bg-zinc-800 dark:text-zinc-100"
           : "text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800/70 dark:hover:text-zinc-200",
