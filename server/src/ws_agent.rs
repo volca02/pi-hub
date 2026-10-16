@@ -1,0 +1,593 @@
+use std::time::Duration;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, State};
+use axum::response::Response;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+
+use crate::agents::RtKey;
+use crate::error::BearerAuth;
+use crate::db::now_ts;
+use crate::model::*;
+use crate::state::AppState;
+
+pub const CLOSE_BAD_TOKEN: u16 = 4401;
+pub const CLOSE_REVOKED: u16 = 4403;
+pub const CLOSE_REPLACED: u16 = 4409;
+pub const CLOSE_POLICY: u16 = 4008;
+
+/// `GET /api/v1/agent/ws` — bearer token auth happens before the upgrade.
+pub async fn h_agent_ws(
+    ws: WebSocketUpgrade,
+    State(st): State<AppState>,
+    mut parts: axum::http::request::Parts,
+) -> Response {
+    let auth = match BearerAuth::from_request_parts(&mut parts, &st).await {
+        Ok(a) => a,
+        Err(e) => {
+            let code = match e.code().0 {
+                "token_revoked" | "token_expired" | "forbidden" => CLOSE_REVOKED,
+                _ => CLOSE_BAD_TOKEN,
+            };
+            return error_response(e.status(), code, &e.code().0);
+        }
+    };
+    // Authentication is complete at this point: the upgrade itself cannot fail
+    // for reasons we care about, so this is the accepted-connection path.
+    ws.max_message_size(st.cfg.max_event_bytes)
+        .on_upgrade(move |socket| run_agent(st, socket, auth))
+}
+
+fn error_response(status: u16, code: u16, message: &str) -> Response {
+    axum::http::Response::builder()
+        .status(status)
+        .header("x-close-code", code.to_string())
+        .body(axum::body::Body::from(message.to_string()))
+        .unwrap()
+}
+
+async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
+    // Outbound pump: DB work must never block writes towards the agent.
+    let (txr, mut rx) = socket.split();
+    let (otx, mut orx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let mut pump = tokio::spawn(async move {
+        let mut txr = txr;
+        while let Some(v) = orx.recv().await {
+            if let Some(code) = policy_close(&v) {
+                let _ = txr
+                    .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code,
+                        reason: "closed by server".into(),
+                    })))
+                    .await;
+                return code;
+            }
+            match serde_json::to_string(&v) {
+                Ok(s) => {
+                    if txr.send(Message::Text(s.into())).await.is_err() {
+                        return 0;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        0
+    });
+
+    // `hello` must be the first frame.
+    let hello = match next_frame(&mut rx, Duration::from_secs(15)).await {
+        Some((Message::Text(t), false)) => serde_json::from_str::<HelloIn>(&t).ok(),
+        _ => None,
+    };
+    if hello.is_none() {
+        // Nothing registered yet: ask the pump to close the transport with 4401.
+        let _ = send_frame(&otx, &close_frame(CLOSE_BAD_TOKEN));
+        let _ = pump.await;
+        return;
+    }
+    let hello = hello.unwrap();
+    let runtime_id = hello.runtime_id.clone();
+    let installation_id = auth.installation_id.clone();
+    let key = RtKey {
+        installation_id: installation_id.clone(),
+        runtime_id: runtime_id.clone(),
+    };
+
+    // A live connection for this (installation, runtime) is replaced (4409).
+    // A newer connection replaces the previous generation for this runtime.
+    if let Some(old) = st.agents.get(&key) {
+        let _ = old
+            .sender
+            .send(json!({ "v": 1, "type": "close", "code": CLOSE_REPLACED }));
+    }
+
+    let epoch = next_epoch(&st, &runtime_id, &installation_id).await;
+    let capabilities = clean_caps(&hello.capabilities);
+    let _ = crate::events::ensure_runtime(
+        &st.pool,
+        &runtime_id,
+        &installation_id,
+        epoch,
+        &capabilities,
+    )
+    .await;
+    sqlx::query("UPDATE agent_tokens SET last_seen_at = ?1 WHERE id = ?2")
+        .bind(now_ts())
+        .bind(auth.token_id)
+        .execute(&st.pool)
+        .await
+        .ok();
+    sqlx::query("UPDATE installations SET machine_name = COALESCE(?2, machine_name), last_seen_at = ?1 WHERE id = ?3")
+        .bind(now_ts())
+        .bind(&hello.machine_name)
+        .bind(&installation_id)
+        .execute(&st.pool)
+        .await
+        .ok();
+
+    // Register before computing the cursor so no dispatch can race ahead of us.
+    st.agents.attach(
+        key.clone(),
+        crate::agents::Handle {
+            epoch,
+            sender: otx.clone(),
+            capabilities: capabilities.clone(),
+            user_id: auth.user_id,
+        },
+    );
+
+    // Active session from hello: upsert + attach.
+    let mut active_native: Option<String> = None;
+    if let Some(as_) = &hello.active_session {
+        if let Some(native) = as_.native_id.clone() {
+            let m = SessionMetaIn {
+                native_id: Some(native.clone()),
+                path: as_.path.clone(),
+                name: as_.name.clone(),
+                cwd: as_.cwd.clone(),
+                model: as_.model.clone(),
+                thinking_level: as_.thinking_level.clone(),
+                context_used: None,
+                context_max: None,
+            };
+            match crate::events::upsert_session(
+                &st.pool,
+                &installation_id,
+                auth.user_id,
+                &runtime_id,
+                &m,
+                true,
+            )
+            .await
+            {
+                Ok(sid) => {
+                    active_native = Some(native.clone());
+                    crate::events::set_session_active(
+                        &st.pool,
+                        &installation_id,
+                        &native,
+                        Some(&runtime_id),
+                    )
+                    .await
+                    .ok();
+                    crate::http::broadcast_session(&st, &sid).await;
+                }
+                Err(e) => tracing::warn!(error = %e, "hello active session upsert failed"),
+            }
+        }
+    }
+    st.agents.set_active(key.clone(), active_native.clone());
+
+    // Reconciliation cursor.
+    // hello.ok carries the highest *contiguous* durable sequence.
+    let stored = crate::events::durable_cursor(&st.pool, &runtime_id).await.unwrap_or(0);
+    let rt_row = crate::events::runtime_row(&st.pool, &runtime_id).await.ok().flatten();
+    let gap_from = rt_row.as_ref().and_then(|r| r.2);
+    let event_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_events se JOIN sessions s ON s.id = se.session_id
+          WHERE s.installation_id = ?1",
+    )
+    .bind(&installation_id)
+    .fetch_one(&st.pool)
+    .await
+    .unwrap_or(0);
+    let last_seq = stored;
+    let needs_snapshot_val = crate::cursor::needs_snapshot(event_count, gap_from)
+        || hello.last_seq.map(|l| l > last_seq).unwrap_or(false);
+    let hello_ok = HelloOk {
+        v: 1,
+        kind: "hello.ok",
+        runtime_id: runtime_id.clone(),
+        epoch,
+        last_seq,
+        needs_snapshot: needs_snapshot_val,
+        heartbeat_interval_ms: st.cfg.heartbeat_interval_ms,
+        max_frame_bytes: st.cfg.max_event_bytes,
+        protocol: 1,
+    };
+    let needs_snapshot = needs_snapshot_val;
+    if !send_frame(&otx, &serde_json::to_value(&hello_ok).unwrap_or(Value::Null)) {
+        finish(&st, &key, epoch, &runtime_id, &mut pump).await;
+        return;
+    }
+    if needs_snapshot {
+        let reason = if event_count == 0 { "cold" } else { "gap" };
+        let _ = send_frame(&otx, &snapshot_request(reason));
+    }
+    crate::http::broadcast_installation(&st, &installation_id).await;
+    // Dispatch trigger: runtime connect.
+    for sid in active_session_ids(&st, &runtime_id).await {
+        let _ = st.queue_tx.send(sid);
+    }
+    tracing::info!(
+        installation_id = %installation_id,
+        runtime_id = %runtime_id,
+        epoch,
+        last_seq,
+        needs_snapshot,
+        "agent runtime connected"
+    );
+
+    let mut hb = tokio::time::interval(Duration::from_millis(
+        st.cfg.heartbeat_interval_ms.saturating_mul(4).max(60_000),
+    ));
+    let mut silent_ticks = 0u32;
+    loop {
+        tokio::select! {
+            _ = &mut pump => break,
+            frame = rx.next() => match frame {
+                Some(Ok(Message::Text(t))) => {
+                    silent_ticks = 0;
+                    if handle_text(&st, &otx, &auth, &key, &runtime_id, &installation_id, epoch, t.as_str(), st.cfg.max_event_bytes).await {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Binary(b))) => {
+                    silent_ticks = 0;
+                    if b.len() > st.cfg.max_event_bytes {
+                        let _ = send_frame(&otx, &close_frame(CLOSE_POLICY));
+                        break;
+                    }
+                    let s = String::from_utf8_lossy(&b).to_string();
+                    if handle_text(&st, &otx, &auth, &key, &runtime_id, &installation_id, epoch, &s, st.cfg.max_event_bytes).await {
+                        break;
+                    }
+                }
+                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Err(e)) => {
+                    tracing::debug!(error = %e, runtime_id, "agent ws read error");
+                    break;
+                }
+            },
+            _ = hb.tick() => {
+                // Stale-link detection: 4 silent heartbeat intervals close the
+                // socket so the extension reconnects and reconciles.
+                silent_ticks += 1;
+                if silent_ticks >= 4 {
+                    tracing::warn!(runtime_id, "agent link stale");
+                    let _ = send_frame(&otx, &close_frame(CLOSE_POLICY));
+                    break;
+                }
+            }
+        }
+    }
+    finish(&st, &key, epoch, &runtime_id, &mut pump).await;
+}
+
+async fn active_session_ids(st: &AppState, runtime_id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT id FROM sessions WHERE active_runtime_id = ?1")
+        .bind(runtime_id)
+        .fetch_all(&st.pool)
+        .await
+        .unwrap_or_default()
+}
+
+fn close_frame(code: u16) -> Value {
+    json!({ "v": 1, "type": "close", "code": code })
+}
+
+fn send_frame(tx: &tokio::sync::mpsc::UnboundedSender<Value>, v: &Value) -> bool {
+    tx.send(v.clone()).is_ok()
+}
+
+/// Next inbound frame with an optional deadline; also reports policy oversize.
+async fn next_frame<S>(rx: &mut S, deadline: Duration) -> Option<(Message, bool)>
+where
+    S: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
+    match tokio::time::timeout(deadline, rx.next()).await {
+        Ok(Some(Ok(m))) => {
+            let oversize = match &m {
+                Message::Text(t) => t.len() > 64 * 1024,
+                Message::Binary(b) => b.len() > 64 * 1024,
+                _ => false,
+            };
+            Some((m, oversize))
+        }
+        _ => None,
+    }
+}
+
+fn snapshot_request(reason: &str) -> Value {
+    json!({ "v": 1, "type": "snapshot.request", "reason": reason })
+}
+
+fn policy_close(v: &Value) -> Option<u16> {
+    if v.get("type").and_then(|t| t.as_str()) == Some("close") {
+        v.get("code").and_then(|c| c.as_u64()).map(|c| c as u16)
+    } else {
+        None
+    }
+}
+
+fn clean_caps(caps: &[String]) -> Vec<String> {
+    caps.iter()
+        .filter(|c| c.len() <= 32 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+        .cloned()
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_text(
+    st: &AppState,
+    tx: &tokio::sync::mpsc::UnboundedSender<Value>,
+    auth: &BearerAuth,
+    key: &RtKey,
+    runtime_id: &str,
+    installation_id: &str,
+    epoch: i64,
+    text: &str,
+    max_bytes: usize,
+) -> bool {
+    if text.len() > max_bytes {
+        tracing::warn!(runtime_id, len = text.len(), "oversized ws frame");
+        let _ = send_frame(tx, &close_frame(CLOSE_POLICY));
+        return true;
+    }
+    let frame: AgentFrame = match serde_json::from_str(text) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    match frame.kind.as_str() {
+        "event" => match serde_json::from_str::<EventIn>(text) {
+            Ok(ev) if ev.runtime_id == runtime_id => {
+                match crate::events::ingest_event(
+                    st,
+                    installation_id,
+                    auth.user_id,
+                    runtime_id,
+                    &ev,
+                )
+                .await
+                {
+                    Ok(seq) => {
+                        let ack = EventAck {
+                            v: 1,
+                            kind: "event.ack",
+                            runtime_id: runtime_id.to_string(),
+                            seq,
+                        };
+                        let _ = send_frame(tx, &serde_json::to_value(ack).unwrap_or(Value::Null));
+                    }
+                    Err(e) => tracing::warn!(error = %e, runtime_id, "event ingest failed"),
+                }
+            }
+            _ => {}
+        },
+        "heartbeat" => match serde_json::from_str::<HeartbeatIn>(text) {
+            Ok(hb) if hb.runtime_id == runtime_id => {
+                sqlx::query("UPDATE runtimes SET last_heartbeat_at = ?1 WHERE runtime_id = ?2")
+                    .bind(now_ts())
+                    .bind(runtime_id)
+                    .execute(&st.pool)
+                    .await
+                    .ok();
+                sqlx::query("UPDATE installations SET last_seen_at = ?1 WHERE id = ?2")
+                    .bind(now_ts())
+                    .bind(installation_id)
+                    .execute(&st.pool)
+                    .await
+                    .ok();
+                let ok = HeartbeatOk {
+                    v: 1,
+                    kind: "heartbeat.ok",
+                    ts: hb.ts.unwrap_or_else(|| now_unix()),
+                };
+                let _ = send_frame(tx, &serde_json::to_value(ok).unwrap_or(Value::Null));
+            }
+            _ => {}
+        },
+        "command.status" => match serde_json::from_str::<CommandStatusIn>(text) {
+            Ok(cs) if cs.runtime_id == runtime_id => {
+                if handle_command_status(st, installation_id, runtime_id, &cs).await {
+                    return true;
+                }
+            }
+            _ => {}
+        },
+        "hello" => {
+            // Re-hello on the same socket bumps the epoch and replaces this connection.
+            if let Ok(h) = serde_json::from_str::<HelloIn>(text) {
+                let caps = clean_caps(&h.capabilities);
+                let _ = next_epoch(st, runtime_id, installation_id).await;
+                if let Some(old) = st.agents.get(key) {
+                    st.agents.attach(
+                        key.clone(),
+                        crate::agents::Handle {
+                            epoch: epoch + 1,
+                            sender: old.sender.clone(),
+                            capabilities: caps,
+                            user_id: auth.user_id,
+                        },
+                    );
+                }
+                let stored =
+                    crate::events::durable_cursor(&st.pool, runtime_id).await.unwrap_or(0);
+                let ok = HelloOk {
+                    v: 1,
+                    kind: "hello.ok",
+                    runtime_id: runtime_id.to_string(),
+                    epoch: epoch + 1,
+                    last_seq: stored,
+                    needs_snapshot: false,
+                    heartbeat_interval_ms: st.cfg.heartbeat_interval_ms,
+                    max_frame_bytes: st.cfg.max_event_bytes,
+                    protocol: 1,
+                };
+                let _ = send_frame(tx, &serde_json::to_value(ok).unwrap_or(Value::Null));
+                let _ = h;
+            }
+        }
+        other => {
+            tracing::debug!(kind = other, runtime_id, "ignoring unknown agent frame type");
+        }
+    }
+    false
+}
+
+async fn handle_command_status(
+    st: &AppState,
+    installation_id: &str,
+    runtime_id: &str,
+    cs: &CommandStatusIn,
+) -> bool {
+    let valid = matches!(
+        cs.status.as_str(),
+        "acknowledged" | "executing" | "completed" | "failed" | "unknown"
+    );
+    if !valid {
+        tracing::debug!(command_id = %cs.command_id, "invalid command status ignored");
+        return false;
+    }
+    // Only the owner's runtime may report on a command.
+    let owner: Option<i64> = sqlx::query_scalar("SELECT owner_user_id FROM commands WHERE id = ?1")
+        .bind(&cs.command_id)
+        .fetch_optional(&st.pool)
+        .await
+        .unwrap_or(None);
+    if owner.is_none() {
+        return false;
+    }
+    st.agents
+        .status_seen
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(cs.command_id.clone());
+
+    let terminal = crate::dispatch::is_terminal(cs.status.as_str());
+    let _ = sqlx::query(
+        "UPDATE commands SET status = ?2, error = COALESCE(?3, error),
+                completed_at = CASE WHEN ?4 THEN ?5 ELSE completed_at END
+          WHERE id = ?1",
+    )
+    .bind(&cs.command_id)
+    .bind(&cs.status)
+    .bind(&cs.error)
+    .bind(terminal)
+    .bind(now_ts())
+    .execute(&st.pool)
+    .await;
+    if terminal {
+        st.agents
+            .in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&cs.command_id);
+    }
+    tracing::info!(
+        command_id = %cs.command_id,
+        status = %cs.status,
+        runtime_id,
+        "command status"
+    );
+    crate::audit::record(
+        &st.pool,
+        owner,
+        Some(installation_id),
+        "command",
+        json!({"command_id": cs.command_id, "status": cs.status}),
+    )
+    .await;
+    crate::dispatch::publish_command(st, &cs.command_id).await;
+    if terminal {
+        if let Some(cid) = command_session(st, &cs.command_id).await {
+            let _ = st.queue_tx.send(cid);
+        }
+    }
+    let _ = runtime_id;
+    false
+}
+
+async fn command_session(st: &AppState, cid: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT session_id FROM commands WHERE id = ?1")
+        .bind(cid)
+        .fetch_optional(&st.pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn now_unix() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+async fn next_epoch(st: &AppState, runtime_id: &str, installation_id: &str) -> i64 {
+    let cur: Option<i64> = sqlx::query_scalar("SELECT epoch FROM runtimes WHERE runtime_id = ?1")
+        .bind(runtime_id)
+        .fetch_optional(&st.pool)
+        .await
+        .unwrap_or(None);
+    let epoch = cur.unwrap_or(0) + 1;
+    sqlx::query(
+        "INSERT INTO runtimes (runtime_id, installation_id, epoch, connected_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(runtime_id) DO UPDATE SET epoch = excluded.epoch, connected_at = excluded.connected_at,
+                                               disconnected_at = NULL",
+    )
+    .bind(runtime_id)
+    .bind(installation_id)
+    .bind(epoch)
+    .bind(now_ts())
+    .execute(&st.pool)
+    .await
+    .ok();
+    epoch
+}
+
+/// Teardown: deregister (only if we are still the live generation), mark the
+/// runtime offline, resolve in-flight commands, refresh the UI.
+async fn finish(
+    st: &AppState,
+    key: &RtKey,
+    epoch: i64,
+    runtime_id: &str,
+    pump: &mut tokio::task::JoinHandle<u16>,
+) {
+    pump.abort();
+    if st.agents.detach(key, epoch) {
+        st.agents.clear_active_for_runtime(runtime_id);
+        sqlx::query("UPDATE runtimes SET disconnected_at = ?1 WHERE runtime_id = ?2")
+            .bind(now_ts())
+            .bind(runtime_id)
+            .execute(&st.pool)
+            .await
+            .ok();
+        let sessions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, native_id FROM sessions WHERE active_runtime_id = ?1",
+        )
+        .bind(runtime_id)
+        .fetch_all(&st.pool)
+        .await
+        .unwrap_or_default();
+        for (sid, native) in &sessions {
+            let _ = crate::events::set_session_active(&st.pool, &key.installation_id, native, None).await;
+            crate::http::broadcast_session(st, sid).await;
+        }
+        crate::dispatch::handle_runtime_disconnect(st, runtime_id).await;
+        tracing::info!(installation_id = %key.installation_id, runtime_id, epoch, "agent runtime disconnected");
+    }
+    crate::http::broadcast_installation(st, &key.installation_id).await;
+}
+

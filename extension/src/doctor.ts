@@ -57,7 +57,7 @@ export function doctorReport(lc: Lifecycle, opts: DoctorOptions, probe?: ProbeRe
     state: status.state,
     pending: status.pending,
     connected_since: fmtAge(lc.connectedSince, Date.now()),
-    last_ack_seq: lc.lastAckSeq,
+    last_unacked_sent: lc.lastUnackedSent,
     outbox: snap.outbox,
     send_buffer: snap.send_buffer,
     dropped_deltas: (snap.outbox as { dropped_intermediate?: number }).dropped_intermediate ?? 0,

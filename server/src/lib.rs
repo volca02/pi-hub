@@ -11,22 +11,53 @@ pub mod fanout;
 pub mod http;
 pub mod model;
 pub mod state;
-pub mod static_files;
 pub mod ws_agent;
 pub mod ws_browser;
 
 pub use config::Config;
 pub use error::{ApiError, AppError};
 pub use state::AppState;
+pub use model::{FanMsg, InstallationOut, SessionSummaryOut, UserOut};
 
 /// Build an application router from a fully-prepared state.
 pub fn router(state: AppState) -> axum::Router {
     http::router(state)
 }
 
-/// Convenience: load config from environment (plus overrides), build state, router.
-pub async fn from_env() -> Result<(axum::Router, AppState), AppError> {
+/// Convenience: read `PI_HUB_*` env, open the DB, build state.
+pub async fn from_env() -> Result<AppState, AppError> {
     let cfg = Config::from_env()?;
-    let state = AppState::connect(cfg).await?;
-    Ok((router(state.clone()), state))
+    AppState::connect(cfg).await
+}
+
+/// Bind `addr` and serve `router` with a graceful ctrl-c/terminate shutdown.
+pub async fn serve(
+    router: axum::Router,
+    addr: std::net::SocketAddr,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

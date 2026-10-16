@@ -1,0 +1,297 @@
+//! Cross-user isolation, admin privilege boundary, revocation, and offline
+//! queue durability (spec §16.1). Same harness style as e2e.rs.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use futures_util::SinkExt;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+
+// ------------------------------------------------------------------ harness
+
+async fn spawn() -> String {
+    let dir = std::env::temp_dir().join(format!("pihub-acl-{}", uuidish()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = pi_hub_server::Config {
+        web_dist_path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web/dist"),
+        database_url: format!("sqlite://{}/hub.db?mode=rwc", dir.display()),
+        bind: "127.0.0.1:0".into(),
+        cookie_secure: false,
+        max_conn: 1,
+        heartbeat_interval_ms: 15_000,
+        dispatch_tick_secs: 15,
+        ..Default::default()
+    };
+    let state = pi_hub_server::AppState::build(cfg).await.unwrap();
+    state.spawn_background();
+    let app = pi_hub_server::router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    format!("http://{addr}")
+}
+
+fn uuidish() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64 ^ (std::process::id() as u64)
+}
+
+#[derive(Clone, Default)]
+struct Jar { session: Option<String>, csrf: Option<String> }
+impl Jar {
+    fn from_resp(set_cookie: &[String]) -> Jar {
+        let mut j = Jar::default();
+        for c in set_cookie {
+            let pair = c.split(';').next().unwrap_or("").to_string();
+            if let Some(v) = pair.strip_prefix("hub_session=") { j.session = Some(v.to_string()); }
+            if let Some(v) = pair.strip_prefix("hub_csrf=") { j.csrf = Some(v.to_string()); }
+        }
+        j
+    }
+    fn header(&self) -> Option<String> {
+        self.session.as_ref().map(|s| format!("hub_session={s}; hub_csrf={}", self.csrf.clone().unwrap_or_default()))
+    }
+    fn csrf(&self) -> Option<String> { self.csrf.clone() }
+}
+
+async fn req(base: &str, method: &str, path: &str, body: Option<Value>, jar: Option<&Jar>, bearer: Option<&str>) -> (u16, Value) {
+    use axum::body::Body;
+    use hyper::client::conn::http1::handshake;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+
+    let addr = base.strip_prefix("http://").unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = handshake(io).await.unwrap();
+    tokio::spawn(async move { let _ = conn.await; });
+    let mut b = hyper::Request::builder().method(method).uri(path);
+    if body.is_some() { b = b.header("content-type", "application/json"); }
+    if let Some(j) = jar {
+        if let Some(h) = j.header() {
+            b = b.header("cookie", h);
+        }
+        if let Some(c) = j.csrf() {
+            b = b.header("x-csrf-token", c);
+        }
+    }
+    if let Some(t) = bearer { b = b.header("authorization", format!("Bearer {t}")); }
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let resp = sender.send_request(b.body(Body::from(payload)).unwrap()).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn req_c(base: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value, Vec<String>) {
+    use axum::body::Body;
+    use hyper::client::conn::http1::handshake;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpStream;
+    let addr = base.strip_prefix("http://").unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = handshake(io).await.unwrap();
+    tokio::spawn(async move { let _ = conn.await; });
+    let mut b = hyper::Request::builder().method(method).uri(path);
+    if body.is_some() { b = b.header("content-type", "application/json"); }
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let resp = sender.send_request(b.body(Body::from(payload)).unwrap()).await.unwrap();
+    let status = resp.status().as_u16();
+    let set_cookie = resp.headers().get_all("set-cookie").iter().map(|v| v.to_str().unwrap().to_string()).collect();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), set_cookie)
+}
+
+async fn login(base: &str, user: &str, pass: &str) -> Jar {
+    let (s, _, c) = req_c(base, "POST", "/api/v1/login", Some(json!({"identifier": user, "password": pass}))).await;
+    assert_eq!(s, 200, "login {user}");
+    Jar::from_resp(&c)
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn agent_ws(base: &str, token: &str) -> Ws {
+    let url = format!("{base}/api/v1/agent/ws").replace("http://", "ws://");
+    let mut r = url.into_client_request().unwrap();
+    r.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _) = connect_async(r).await.expect("agent ws");
+    ws
+}
+
+async fn hello_ok(ws: &mut Ws, runtime_id: &str, native_id: &str) {
+    ws.send(Message::Text(json!({
+        "v":1,"type":"hello","runtime_id":runtime_id,"machine_name":"box","pi_version":"t",
+        "capabilities":["prompt"],"last_seq":0,
+        "active_session":{"native_id":native_id,"name":"n","cwd":"/w"}
+    }).to_string().into())).await.unwrap();
+    for _ in 0..15 {
+        match tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(ws)).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "hello.ok" { return; }
+            }
+            _ => break,
+        }
+    }
+    panic!("no hello.ok");
+}
+
+/// Next text frame within a budget, as JSON.
+async fn next_json(ws: &mut Ws, budget: Duration) -> Option<Value> {
+    for _ in 0..20 {
+        match tokio::time::timeout(budget, futures_util::StreamExt::next(ws)).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) { return Some(v); }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// -------------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn users_cannot_see_or_control_each_others_sessions() {
+    let base = spawn().await;
+    let (s, _, _c) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+
+    for name in ["alice", "bob"] {
+        let (s, _) = req(&base, "POST", "/api/v1/users", Some(json!({"username":name,"email":format!("{name}@t.l"),"password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+        assert_eq!(s, 201, "create {name}");
+    }
+    let alice = login(&base, "alice", "Us3r-Pass!").await;
+    let bob = login(&base, "bob", "Us3r-Pass!").await;
+
+    // alice connects an agent and sends a canonical event
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"a"})), &alice).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+    let mut ws = agent_ws(&base, &token).await;
+    hello_ok(&mut ws, "rt_alice_1", "alice-native").await;
+    ws.send(Message::Text(json!({"v":1,"type":"event","runtime_id":"rt_alice_1","seq":1,
+        "event":{"kind":"message.end","class":"canonical","message_id":"a1","role":"assistant","text":"alice secret"}}).to_string().into())).await.unwrap();
+    // wait for its ack before dropping
+    for _ in 0..15 {
+        if let Some(v) = next_json(&mut ws, Duration::from_secs(5)).await {
+            if v["type"] == "event.ack" { break; }
+        } else { break; }
+    }
+    let _ = ws.close(None).await;
+
+    // alice sees her session
+    let (s, mine) = req(&base, "GET", "/api/v1/sessions", None, Some(&alice), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(mine["sessions"].as_array().map(Vec::len), Some(1), "{mine:?}");
+    let ss = mine["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    // bob sees nothing and cannot read or control alice's session
+    let (_, theirs) = req(&base, "GET", "/api/v1/sessions", None, Some(&bob), None).await;
+    assert_eq!(theirs["sessions"].as_array().map(Vec::len), Some(0));
+    for (m, p, b) in [
+        ("GET", format!("/api/v1/sessions/{ss}"), None),
+        ("GET", format!("/api/v1/sessions/{ss}/events"), None),
+        ("POST", format!("/api/v1/sessions/{ss}/commands"), Some(json!({"kind":"prompt","payload":{"text":"hi"}}))),
+    ] {
+        let (st, _) = req(&base, m, &p, b, Some(&bob), None).await;
+        assert!(st == 403 || st == 404, "bob {m} {p}: {st}");
+    }
+
+    // admin manages accounts but cannot read conversations (spec §4.1)
+    let (s, users) = req(&base, "GET", "/api/v1/users", None, Some(&root), None).await;
+    assert_eq!(s, 200);
+    assert!(users["users"].as_array().map(Vec::len) == Some(3));
+    let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&root), None).await;
+    assert_eq!(sess["sessions"].as_array().map(Vec::len), Some(0), "admin must not list user sessions");
+    let (st, _) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/events"), None, Some(&root), None).await;
+    assert!(st == 403 || st == 404, "admin reading events: {st}");
+}
+
+/// POST returning JSON *and* cookies helper (for token creation on behalf of a user).
+async fn req_c0(base: &str, method: &str, path: &str, body: Option<Value>, jar: &Jar) -> (u16, Value, Vec<String>) {
+    let (s, v) = req(base, method, path, body, Some(jar), None).await;
+    (s, v, Vec::new())
+}
+
+#[tokio::test]
+async fn revoked_token_blocks_reconnect() {
+    let base = spawn().await;
+    req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    let root = login(&base, "root", "R00t-Pass!").await;
+    req(&base, "POST", "/api/v1/users", Some(json!({"username":"carol","email":"c@t.l","password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+    let carol = login(&base, "carol", "Us3r-Pass!").await;
+    let (_, t) = req(&base, "POST", "/api/v1/tokens", Some(json!({"label":"c"})), Some(&carol), None).await;
+    let token = t["token"].as_str().unwrap().to_string();
+    let tid = t["record"]["id"].as_i64().or(t["token_record"]["id"].as_i64()).unwrap_or(1);
+
+    // first connect works and hello is accepted
+    let mut ws = agent_ws(&base, &token).await;
+    hello_ok(&mut ws, "rt_c_1", "c-native").await;
+    let _ = ws.close(None).await;
+
+    let (s, _) = req(&base, "POST", &format!("/api/v1/tokens/{tid}/revoke"), Some(json!({})), Some(&carol), None).await;
+    assert!(s == 200 || s == 204, "revoke {s}");
+    let url = format!("{base}/api/v1/agent/ws").replace("http://", "ws://");
+    let mut r = url.into_client_request().unwrap();
+    r.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let refused = connect_async(r).await.is_err();
+    assert!(refused, "revoked token must not connect");
+
+    let mut r2 = format!("{base}/api/v1/agent/ws").replace("http://", "ws://").into_client_request().unwrap();
+    r2.headers_mut().insert("authorization", "Bearer phub_bogus".parse().unwrap());
+    assert!(connect_async(r2).await.is_err(), "bogus token must not connect");
+}
+
+#[tokio::test]
+async fn queue_survives_disconnect_and_dispatches_to_matching_session() {
+    let base = spawn().await;
+    req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    let root = login(&base, "root", "R00t-Pass!").await;
+    req(&base, "POST", "/api/v1/users", Some(json!({"username":"dave","email":"d@t.l","password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+    let dave = login(&base, "dave", "Us3r-Pass!").await;
+    let (_, t) = req(&base, "POST", "/api/v1/tokens", Some(json!({"label":"d"})), Some(&dave), None).await;
+    let token = t["token"].as_str().unwrap().to_string();
+
+    // connect once so the session record exists, then drop the connection
+    let mut ws = agent_ws(&base, &token).await;
+    hello_ok(&mut ws, "rt_d_1", "dave-native").await;
+    let _ = ws.close(None).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&dave), None).await;
+    let ss = sess["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    // queue a prompt while the runtime is offline
+    let (s, c) = req(&base, "POST", &format!("/api/v1/sessions/{ss}/commands"),
+        Some(json!({"kind":"prompt","payload":{"text":"queued while offline"},"idempotency_key":"k1"})), Some(&dave), None).await;
+    assert_eq!(s, 201, "{c:?}");
+    let cid = c["command"]["id"].as_str().unwrap().to_string();
+
+    // reconnect same runtime+session: the queued prompt must be delivered
+    let mut ws = agent_ws(&base, &token).await;
+    hello_ok(&mut ws, "rt_d_1", "dave-native").await;
+    let mut delivered = false;
+    for _ in 0..25 {
+        let Some(v) = next_json(&mut ws, Duration::from_secs(5)).await else { break };
+        if v["type"] == "command.execute" && v["command_id"] == cid {
+            delivered = true;
+            for st in ["acknowledged", "executing", "completed"] {
+                ws.send(Message::Text(json!({"v":1,"type":"command.status","runtime_id":"rt_d_1","command_id":cid,"status":st}).to_string().into())).await.unwrap();
+            }
+            break;
+        }
+    }
+    assert!(delivered, "queued prompt was not dispatched after reconnect");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, cmds) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/commands"), None, Some(&dave), None).await;
+    let c = cmds["commands"].as_array().unwrap().iter().find(|c| c["id"] == cid).unwrap();
+    assert_eq!(c["status"], "completed", "{cmds:?}");
+    let _ = ws.close(None).await;
+}

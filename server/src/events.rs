@@ -1,0 +1,600 @@
+use serde_json::{json, Value};
+use sqlx::SqlitePool;
+
+use crate::cursor::{self, CursorInput};
+use crate::db::{new_id, now_ts};
+use crate::error::sqlx_err;
+use crate::model::*;
+use crate::state::AppState;
+
+/// Highest sequence this runtime has durably stored (used as the ack cursor base).
+pub async fn max_seq(pool: &SqlitePool, runtime_id: &str) -> Result<i64, sqlx::Error> {
+    let v: Option<i64> = sqlx::query_scalar("SELECT MAX(sequence) FROM session_events WHERE runtime_id = ?1")
+        .bind(runtime_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(v.unwrap_or(0))
+}
+
+pub async fn stored_seqs_above(
+    pool: &SqlitePool,
+    runtime_id: &str,
+    from: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let v: Vec<i64> = sqlx::query_scalar(
+        "SELECT sequence FROM session_events WHERE runtime_id = ?1 AND sequence > ?2 ORDER BY sequence",
+    )
+    .bind(runtime_id)
+    .bind(from)
+    .fetch_all(pool)
+    .await?;
+    Ok(v)
+}
+
+pub async fn runtime_row(
+    pool: &SqlitePool,
+    runtime_id: &str,
+) -> Result<Option<(String, i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as("SELECT installation_id, last_seq, gap_from FROM runtimes WHERE runtime_id = ?1")
+        .bind(runtime_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Session metadata upsert (`hello.active_session` / `event.session`).
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_session(
+    pool: &SqlitePool,
+    installation_id: &str,
+    owner_user_id: i64,
+    runtime_id: &str,
+    m: &SessionMetaIn,
+    set_active: bool,
+) -> Result<String, sqlx::Error> {
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+    )
+    .bind(installation_id)
+    .bind(&m.native_id)
+    .fetch_optional(pool)
+    .await?;
+    let now = now_ts();
+    let id = match existing {
+        Some(id) => id,
+        None => new_id("ss_"),
+    };
+    sqlx::query(
+        "INSERT INTO sessions (id, installation_id, owner_user_id, native_id, native_path, name, cwd,
+                               model, thinking_level, context_used, context_max, active_runtime_id,
+                               updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            native_path       = COALESCE(excluded.native_path, sessions.native_path),
+            name              = COALESCE(excluded.name, sessions.name),
+            cwd               = COALESCE(excluded.cwd, sessions.cwd),
+            model             = COALESCE(excluded.model, sessions.model),
+            thinking_level    = COALESCE(excluded.thinking_level, sessions.thinking_level),
+            context_used      = COALESCE(excluded.context_used, sessions.context_used),
+            context_max       = COALESCE(excluded.context_max, sessions.context_max),
+            active_runtime_id = COALESCE(excluded.active_runtime_id, sessions.active_runtime_id),
+            updated_at        = excluded.updated_at",
+    )
+    .bind(&id)
+    .bind(installation_id)
+    .bind(owner_user_id)
+    .bind(&m.native_id)
+    .bind(&m.path)
+    .bind(&m.name)
+    .bind(&m.cwd)
+    .bind(&m.model)
+    .bind(&m.thinking_level)
+    .bind(m.context_used)
+    .bind(m.context_max)
+    .bind(if set_active { Some(runtime_id) } else { None })
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+/// Attach a session to its runtime (hello) or detach (disconnect).
+pub async fn set_session_active(
+    pool: &SqlitePool,
+    installation_id: &str,
+    native_id: &str,
+    runtime_id: Option<&str>,
+) -> Result<Vec<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+    )
+    .bind(installation_id)
+    .bind(native_id)
+    .fetch_all(pool)
+    .await?;
+    for id in &ids {
+        sqlx::query("UPDATE sessions SET active_runtime_id = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(runtime_id)
+            .bind(now_ts())
+            .bind(id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(ids)
+}
+
+/// Ingest one `event` frame. Returns the ack cursor to send back.
+pub async fn ingest_event(
+    st: &AppState,
+    installation_id: &str,
+    owner_user_id: i64,
+    runtime_id: &str,
+    frame: &EventIn,
+) -> Result<i64, sqlx::Error> {
+    let pool = &st.pool;
+    let kind = frame
+        .event
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let class = match known_event_kind(&kind) {
+        Some(c) => c,
+        None => {
+            tracing::debug!(kind, runtime_id, "unknown event kind dropped");
+            return Ok(current_ack(pool, runtime_id).await?);
+        }
+    };
+
+    // Resolve target session: explicit metadata, else the runtime's active session.
+    let session_id: Option<String> = if let Some(m) = frame.session.as_ref().filter(|m| m.native_id.is_some()) {
+        Some(upsert_session(pool, installation_id, owner_user_id, runtime_id, m, true).await?)
+    } else if let Some((_, _, _)) = runtime_row(pool, runtime_id).await? {
+        let native: Option<String> = sqlx::query_scalar(
+            "SELECT native_id FROM sessions WHERE installation_id = ?1 AND active_runtime_id = ?2 LIMIT 1",
+        )
+        .bind(installation_id)
+        .bind(runtime_id)
+        .fetch_optional(pool)
+        .await?;
+        match native {
+            Some(n) => {
+                sqlx::query_as::<_, (String,)>(
+                    "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+                )
+                .bind(installation_id)
+                .bind(&n)
+                .fetch_optional(pool)
+                .await?
+                .map(|r| r.0)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let session_id = match session_id {
+        Some(s) => s,
+        None => {
+            tracing::warn!(runtime_id, seq = frame.seq, "event without resolvable session");
+            return Ok(current_ack(pool, runtime_id).await?);
+        }
+    };
+
+    if kind == "history.snapshot" {
+        let cursor = current_ack(pool, runtime_id).await?;
+        if frame.seq > cursor + MAX_HOLE {
+            // A snapshot far ahead of the cursor means a desynchronized runtime;
+            // applying it would silently drop the events in between.
+            tracing::warn!(runtime_id, seq = frame.seq, cursor, "snapshot refused: too far ahead");
+            return Ok(cursor);
+        }
+        return apply_snapshot(st, installation_id, owner_user_id, runtime_id, &session_id, frame).await;
+    }
+
+    // Contract payloads are flat on `event` (e.g. `{kind, message_id, role, text}`);
+    // tolerate a nested `payload` object as well.
+    let payload: Value = match frame.event.get("payload") {
+        Some(p) if p.is_object() => {
+            let mut m = p.as_object().cloned().unwrap_or_default();
+            for (k, v) in frame.event.as_object().into_iter().flatten() {
+                if !WIRE_ONLY_FIELDS.contains(&k.as_str()) && !m.contains_key(k) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(m)
+        }
+        _ => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in frame.event.as_object().into_iter().flatten() {
+                if !WIRE_ONLY_FIELDS.contains(&k.as_str()) {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(m)
+        }
+    };
+    let has_gap = if kind == "history.gap" {
+        Some(frame.seq)
+    } else {
+        None
+    };
+
+    let (last_seq, gap_from) = match runtime_row(pool, runtime_id).await? {
+        Some((_, ls, g)) => (ls, g),
+        None => (0, None),
+    };
+    // The cursor base is the highest *contiguous* ack, not MAX(sequence): an
+    // out-of-order buffer above the cursor must never be acknowledged early.
+    // Snapshots are stored in a reserved band, so the live cursor (and the
+    // forward walk over stored rows) must stay below it.
+    let base = last_seq.min(live_cursor_cap(SNAPSHOT_SEQ_BAND));
+    let above: Vec<i64> = stored_seqs_above(pool, runtime_id, base)
+        .await?
+        .into_iter()
+        .take_while(|s| *s < SNAPSHOT_SEQ_BAND)
+        .collect();
+
+    // Durable insert first: ack is only ever sent after a commit.
+    // Only genuinely new rows are fanned out and counted as an update.
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO session_events (session_id, runtime_id, sequence, kind, class, payload)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .bind(&session_id)
+    .bind(runtime_id)
+    .bind(frame.seq)
+    .bind(&kind)
+    .bind(class.as_str())
+    .bind(payload.to_string())
+    .execute(pool)
+    .await?
+        .rows_affected()
+        > 0;
+
+    let out = cursor::ingest(&CursorInput::new(base, frame.seq, gap_from, has_gap, &above));
+    // Every event is answered so the extension can retire it from the outbox;
+    // holding the cursor (not the ack frame) is what signals an unresolved gap.
+    if out.stale {
+        tracing::debug!(runtime_id, seq = frame.seq, cursor = out.last_seq, "non-contiguous event stored");
+    }
+    if let Some(g) = out.gap_from {
+        if Some(g) != gap_from {
+            sqlx::query("UPDATE runtimes SET gap_from = ?1 WHERE runtime_id = ?2")
+                .bind(g)
+                .bind(runtime_id)
+                .execute(pool)
+                .await?;
+        }
+    } else if gap_from.is_some() && out.gap_resolved {
+        sqlx::query("UPDATE runtimes SET gap_from = NULL WHERE runtime_id = ?1")
+            .bind(runtime_id)
+            .execute(pool)
+            .await?;
+    }
+    if out.last_seq != last_seq {
+        sqlx::query("UPDATE runtimes SET last_seq = ?1 WHERE runtime_id = ?2")
+            .bind(out.last_seq)
+            .bind(runtime_id)
+            .execute(pool)
+            .await?;
+    }
+    if out.new_gap {
+        // A snapshot may only be requested once per open gap: `snapshot.request`
+        // is otherwise re-sent from `hello.ok` on reconnect.
+        tracing::warn!(runtime_id, gap_from = ?out.gap_from, "event gap detected");
+        crate::dispatch::send_to_runtime(st, installation_id, runtime_id, &snapshot_request("gap"));
+    }
+    if !inserted {
+        tracing::debug!(runtime_id, seq = frame.seq, "duplicate event ignored");
+    }
+
+    if inserted {
+        fanout_event(st, &session_id, runtime_id, frame.seq, &kind, class, &payload).await;
+        apply_session_meta(st, &session_id, &kind, &payload).await;
+        if kind == "message.end" {
+            if let Some(cmd_id) = payload.get("command_id").and_then(|v| v.as_str()) {
+                crate::dispatch::complete_by_tag(st, cmd_id).await;
+            }
+        }
+        broadcast_session(st, &session_id).await;
+    }
+    Ok(out.last_seq)
+}
+
+fn snapshot_request(reason: &str) -> Value {
+    json!({ "v": 1, "type": "snapshot.request", "reason": reason })
+}
+
+async fn current_ack(pool: &SqlitePool, runtime_id: &str) -> Result<i64, sqlx::Error> {
+    let v: Option<i64> = sqlx::query_scalar("SELECT last_seq FROM runtimes WHERE runtime_id = ?1")
+        .bind(runtime_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(v.unwrap_or(0))
+}
+
+async fn fanout_event(
+    st: &AppState,
+    session_id: &str,
+    runtime_id: &str,
+    seq: i64,
+    kind: &str,
+    class: EventClass,
+    payload: &Value,
+) {
+    let owner: Option<i64> = sqlx::query_scalar("SELECT owner_user_id FROM sessions WHERE id = ?1")
+        .bind(session_id)
+        .fetch_optional(&st.pool)
+        .await
+        .unwrap_or(None);
+    let ev = EventOut {
+        id: sqlx::query_scalar::<_, i64>("SELECT id FROM session_events WHERE runtime_id = ?1 AND sequence = ?2")
+            .bind(runtime_id)
+            .bind(seq)
+            .fetch_optional(&st.pool)
+            .await
+            .unwrap_or(None)
+            .unwrap_or(0),
+        session_id: session_id.to_string(),
+        sequence: seq,
+        kind: kind.to_string(),
+        class: class.as_str().to_string(),
+        payload: payload.clone(),
+        created_at: now_ts(),
+    };
+    st.fanout.publish(FanMsg::Event {
+        owner,
+        event: ev,
+        session: crate::http::session_summary(st, session_id).await.ok(),
+    });
+}
+
+/// `session.meta` / `agent.state` maintenance.
+async fn apply_session_meta(st: &AppState, session_id: &str, kind: &str, payload: &Value) {
+    if kind != "session.meta" {
+        return;
+    }
+    let g = |k: &str| payload.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let gi = |k: &str| payload.get(k).and_then(|v| v.as_i64());
+    let _ = sqlx::query(
+        "UPDATE sessions SET
+            name           = COALESCE(?1, name),
+            model          = COALESCE(?2, model),
+            thinking_level = COALESCE(?3, thinking_level),
+            cwd            = COALESCE(?4, cwd),
+            context_used   = COALESCE(?5, context_used),
+            context_max    = COALESCE(?6, context_max),
+            updated_at     = ?7
+         WHERE id = ?8",
+    )
+    .bind(g("name"))
+    .bind(g("model"))
+    .bind(g("thinking_level"))
+    .bind(g("cwd"))
+    .bind(gi("context_used"))
+    .bind(gi("context_max"))
+    .bind(now_ts())
+    .bind(session_id)
+    .execute(&st.pool)
+    .await
+    .map_err(sqlx_err);
+}
+
+async fn broadcast_session(st: &AppState, session_id: &str) {
+    if let Some(summary) = crate::http::session_summary(st, session_id).await.ok() {
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_user_id FROM sessions WHERE id = ?1")
+            .bind(session_id)
+            .fetch_optional(&st.pool)
+            .await
+            .unwrap_or(None);
+        st.fanout.publish(FanMsg::Session {
+            owner,
+            session: summary,
+        });
+    }
+}
+
+/// Wire envelope fields: they classify the row but are not payload content.
+const WIRE_ONLY_FIELDS: &[&str] = &["kind", "class", "seq", "payload"];
+
+/// Highest live sequence that cannot collide with the snapshot band.
+pub const fn live_cursor_cap(band: i64) -> i64 {
+    band - 1
+}
+
+/// Synthesized snapshot rows live in a reserved band so the authoritative
+/// transcript can replace the projection without acknowledging sequences the
+/// agent has not confirmed; the ack cursor itself stays at the contiguous one.
+const SNAPSHOT_SEQ_BAND: i64 = 1_000_000;
+
+/// `history.snapshot` is the authoritative transcript: replace all canonical
+/// `message.*` / `tool.*` events with synthesized ones, then reset the cursor
+/// baseline so canonical replay is idempotent.
+/// A snapshot may only be applied within one buffer window of the cursor.
+const MAX_HOLE: i64 = 64;
+
+pub async fn apply_snapshot(
+    st: &AppState,
+    installation_id: &str,
+    owner_user_id: i64,
+    runtime_id: &str,
+    session_id: &str,
+    frame: &EventIn,
+) -> Result<i64, sqlx::Error> {
+    let snap: HistorySnapshot = serde_json::from_value(
+        frame
+            .event
+            .get("payload")
+            .cloned()
+            .unwrap_or(Value::Object(Default::default())),
+    )
+    .unwrap_or(HistorySnapshot { messages: vec![] });
+
+    sqlx::query(
+        "DELETE FROM session_events
+          WHERE session_id = ?1 AND class = 'canonical'
+            AND (kind LIKE 'message.%' OR kind LIKE 'tool.%')",
+    )
+    .bind(session_id)
+    .execute(&st.pool)
+    .await?;
+
+    let cursor: i64 = runtime_row(&st.pool, runtime_id)
+        .await?
+        .map(|(_, ls, _)| ls)
+        .unwrap_or(0);
+    let mut seq = SNAPSHOT_SEQ_BAND + cursor;
+    for (idx, m) in snap.messages.iter().enumerate() {
+        seq += 1;
+        let (kind, payload) = match m.role.as_str() {
+            "tool" => (
+                "tool.end",
+                json!({
+                    "tool_call_id": m.tool_call_id.clone().unwrap_or_else(|| format!("hist_{idx}")),
+                    "message_id": format!("hist_{idx}"),
+                    "name": m.name.clone().unwrap_or_default(),
+                    "is_error": m.is_error.unwrap_or(false),
+                    "output": m.text,
+                    "args": m.args_summary,
+                    "source": null,
+                    "history": true
+                }),
+            ),
+            role => (
+                "message.end",
+                json!({
+                    "message_id": format!("hist_{idx}"),
+                    "role": role,
+                    "text": m.text,
+                    "thinking": m.thinking,
+                    "source": null,
+                    "history": true
+                }),
+            ),
+        };
+            sqlx::query(
+                "INSERT OR IGNORE INTO session_events (session_id, runtime_id, sequence, kind, class, payload)
+                 VALUES (?1, ?2, ?3, ?4, 'canonical', ?5)",
+            )
+            .bind(session_id)
+            .bind(runtime_id)
+            .bind(seq)
+            .bind(kind)
+            .bind(payload.to_string())
+            .execute(&st.pool)
+            .await?;
+    }
+
+    // The loss marker is consumed: the gap is repaired and the *live* ingest
+    // cursor advances past the snapshot, so canonical replay after the snapshot
+    // is idempotent. Synthesized rows live in the reserved band (UNIQUE
+    // (runtime_id, sequence) cannot collide with live sequences).
+    sqlx::query("UPDATE runtimes SET last_seq = ?1, gap_from = NULL WHERE runtime_id = ?2")
+        .bind(frame.seq.min(live_cursor_cap(SNAPSHOT_SEQ_BAND)))
+        .bind(runtime_id)
+        .execute(&st.pool)
+        .await?;
+    let _ = sqlx::query("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .bind(format!("snapshot_baseline.{runtime_id}"))
+        .bind(seq.to_string())
+        .execute(&st.pool)
+        .await;
+    crate::dispatch::send_to_runtime(
+        st,
+        installation_id,
+        runtime_id,
+        &json!({"v": 1, "type": "event.ack", "runtime_id": runtime_id, "seq": frame.seq}),
+    );
+    tracing::info!(
+        runtime_id,
+        session_id,
+        messages = snap.messages.len(),
+        cursor = frame.seq,
+        "history snapshot applied"
+    );
+    let _ = owner_user_id;
+    broadcast_session(st, session_id).await;
+    Ok(seq)
+}
+
+/// Highest contiguous durable cursor for a runtime (hello.ok.last_seq).
+pub async fn durable_cursor(pool: &SqlitePool, runtime_id: &str) -> Result<i64, sqlx::Error> {
+    current_ack(pool, runtime_id).await
+}
+
+/// Test-only: number of stored event rows for a session.
+pub async fn event_count(pool: &SqlitePool, session_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM session_events WHERE session_id = ?1")
+        .bind(session_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+}
+
+/// Prune transient (intermediate/presence) events: older than N hours or more
+/// than `max_rows` rows per session.
+pub async fn retention_prune(st: &AppState) {
+    let cutoff = crate::db::ts_minus_secs(st.cfg.retention_hours.saturating_mul(3600));
+    let r = sqlx::query(
+        "DELETE FROM session_events WHERE class IN ('intermediate','presence') AND created_at < ?1",
+    )
+    .bind(&cutoff)
+    .execute(&st.pool)
+    .await;
+    let r2 = sqlx::query(
+        "DELETE FROM session_events WHERE class IN ('intermediate','presence') AND id IN (
+             SELECT id FROM (
+               SELECT id, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY id DESC) AS rn
+                 FROM session_events WHERE class IN ('intermediate','presence')
+             ) WHERE rn > ?1
+         )",
+    )
+    .bind(st.cfg.retention_max_rows)
+    .execute(&st.pool)
+    .await;
+    match (r, r2) {
+        (Ok(a), Ok(b)) => {
+            let n = a.rows_affected() + b.rows_affected();
+            if n > 0 {
+                tracing::info!(pruned = n, "retention prune");
+            }
+        }
+        (a, b) => {
+            if let Err(e) = a.and(b) {
+                tracing::warn!(error = %e, "retention prune failed");
+            }
+        }
+    }
+}
+
+/// Convenience wrapper used by tests: ingest with no prior runtime row.
+pub async fn ensure_runtime(
+    pool: &SqlitePool,
+    runtime_id: &str,
+    installation_id: &str,
+    epoch: i64,
+    capabilities: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO runtimes (runtime_id, installation_id, epoch, capabilities, connected_at, extension_version, pi_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(runtime_id) DO UPDATE SET
+            epoch = excluded.epoch,
+            capabilities = excluded.capabilities,
+            connected_at = excluded.connected_at,
+            extension_version = COALESCE(excluded.extension_version, runtimes.extension_version),
+            pi_version = COALESCE(excluded.pi_version, runtimes.pi_version),
+            disconnected_at = NULL",
+    )
+    .bind(runtime_id)
+    .bind(installation_id)
+    .bind(epoch)
+    .bind(serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".into()))
+    .bind(now_ts())
+    .bind::<Option<String>>(None)
+    .bind::<Option<String>>(None)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+

@@ -1,0 +1,111 @@
+use std::str::FromStr;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use crate::error::AppError;
+
+pub const MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Strip URL options sqlx does not understand (`mode=rwc`, `_journal`, ...).
+fn clean_url(url: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
+    };
+    let base = base
+        .strip_prefix("sqlite://")
+        .map(|p| format!("sqlite:{p}"))
+        .unwrap_or_else(|| base.to_string());
+    match query {
+        Some(q) => {
+            let keep: Vec<&str> = q
+                .split('&')
+                .filter(|kv| {
+                    let k = kv.split('=').next().unwrap_or("");
+                    !matches!(
+                        k,
+                        "mode" | "_journal" | "_busy" | "cache" | "busy_timeout" | "journal_mode"
+                    )
+                })
+                .collect();
+            if keep.is_empty() {
+                base
+            } else {
+                format!("{base}?{}", keep.join("&"))
+            }
+        }
+        None => base,
+    }
+}
+
+/// Path portion of a sqlite URL, if it refers to a local file.
+pub fn url_path(url: &str) -> Option<String> {
+    let rest = clean_url(url);
+    let p = rest.strip_prefix("sqlite:")?;
+    if p.is_empty() || p == ":memory:" {
+        None
+    } else {
+        Some(p.to_string())
+    }
+}
+
+/// Create the pool: WAL + busy_timeout pragmas, embedded migrations applied.
+pub async fn connect(database_url: &str, max_size: u32) -> Result<SqlitePool, AppError> {
+    let url = clean_url(database_url);
+    if let Some(path) = url_path(database_url) {
+        if let Some(parent) = std::path::Path::new(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+    }
+    let opts = SqliteConnectOptions::from_str(&url)
+        .map_err(|e| AppError::Config(format!("bad database url: {e}")))?
+        .create_if_missing(true)
+        .busy_timeout(std::time::Duration::from_millis(5000))
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(max_size)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .connect_with(opts)
+        .await
+        .map_err(|e| AppError::Db(format!("cannot open database: {e}")))?;
+
+    sqlx::query("PRAGMA journal_mode=WAL")
+        .execute(&pool)
+        .await
+        .ok();
+    sqlx::query("PRAGMA foreign_keys=ON")
+        .execute(&pool)
+        .await
+        .ok();
+
+    MIGRATOR
+        .run(&pool)
+        .await
+        .map_err(|e| AppError::Db(format!("migration failed: {e}")))?;
+    Ok(pool)
+}
+
+/// Current UTC timestamp in the same format the schema defaults use.
+pub fn now_ts() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// `now - days` as a schema-format timestamp.
+pub fn ts_minus_secs(secs: i64) -> String {
+    (time::OffsetDateTime::now_utc() - time::Duration::seconds(secs))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// `inst_`/`ss_`/`cmd_` + 24 hex chars.
+pub fn new_id(prefix: &str) -> String {
+    let mut b = [0u8; 12];
+    crate::auth::fill_random(&mut b);
+    format!("{prefix}{}", hex::encode(b))
+}

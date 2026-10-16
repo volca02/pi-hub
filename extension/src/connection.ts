@@ -138,6 +138,15 @@ export class ConnectionWorker {
     void this.maybeSendSnapshot(reason);
   }
 
+  /** New event enqueued: try to send immediately. Called from pi event
+   * handlers via a microtask — pump itself stays synchronous. */
+  kick(): void {
+    if (this.closed) return;
+    queueMicrotask(() => {
+      if (this.alive() && this.helloOk) this.pump();
+    });
+  }
+
   // -------------------------------------------------------------------------
   // internals
   // -------------------------------------------------------------------------
@@ -350,6 +359,11 @@ export class ConnectionWorker {
           continue;
         }
       }
+      if (rec.ev.class === "canonical" && this.awaitingAck) {
+        // One canonical in flight: stop until its ack arrives. Transients
+        // behind it still go out below when they reach the head.
+        break;
+      }
       if (typeof rec.seq !== "number") rec.seq = ++this.seq;
       const frame = buildEventFrame(this.deps.runtimeId, rec.seq, rec.ev, session);
       const text = encodeFrame(frame);
@@ -370,13 +384,11 @@ export class ConnectionWorker {
         buf.shift();
         continue;
       }
-      if (!this.awaitingAck) {
-        // Wait for the ack of the oldest un-acked canonical before sending
-        // more canonicals. This bounds the buffer and keeps a clean replay
-        // cursor at the cost of one ack-RTT per durable event.
-        this.awaitingAck = true;
-        break;
-      }
+      // Wait for the ack of the oldest un-acked canonical before sending
+      // more canonicals. This bounds the buffer and keeps a clean replay
+      // cursor at the cost of one ack-RTT per durable event.
+      this.awaitingAck = true;
+      break;
     }
     if (sentAny) this.updateSyncState();
     void this.maybeSendSnapshot("resync");

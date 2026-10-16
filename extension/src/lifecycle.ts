@@ -21,6 +21,7 @@ import { ConnectionWorker, type TickHandle, type WebSocketFactory } from "./conn
 import { Outbox, type OutboxRecord } from "./outbox.ts";
 import { buildSnapshot } from "./events.ts";
 import { CommandExecutor, Dispatch } from "./dispatch.ts";
+import { classOf } from "./protocol.ts";
 import type { CommandExecuteFrame, CommandStatusValue, SessionMetaFrame } from "./protocol.ts";
 import { StatusStore } from "./status.ts";
 import type { ExtensionAPIT, ExtensionContextT, SessionEntryT } from "./pi-shim.js";
@@ -64,7 +65,9 @@ export class Lifecycle {
   };
   lastError: string | null = null;
   connectedSince: number | null = null;
-  lastAckSeq = 0;
+  /** Highest seq of a canonical event written to the socket but not yet
+   * acknowledged. Reset on each new generation (worker restart). */
+  lastUnackedSent = 0;
   config: LoadedConfig | null = null;
   disabled = false;
 
@@ -103,6 +106,7 @@ export class Lifecycle {
   onSessionStart(pi: ExtensionAPIT, ctx: ExtensionContextT): void {
     this.teardown("session_start replacement");
     this.gen++;
+    this.lastUnackedSent = 0;
     const gen = this.gen;
     this.pi = pi;
     this.currentCtx = ctx;
@@ -289,7 +293,7 @@ export class Lifecycle {
       onAuthFailure: () => {
         /* worker stopped itself; /hub-setup or /hub-reconnect restarts it */
       },
-      lastSeqSent: () => this.lastAckSeq,
+      lastSeqSent: () => this.lastUnackedSent,
       setLastError: (m) => {
         if (this.gen !== gen) return;
         this.setLastError(m);
@@ -309,9 +313,15 @@ export class Lifecycle {
       now: this.nowFn,
       wsFactory,
       onSend: (frame) => {
-        const f = frame as { type?: string; seq?: number };
-        if (f && f.type === "event" && typeof f.seq === "number") {
-          this.lastAckSeq = Math.max(this.lastAckSeq, f.seq);
+        // Only a canonical event that actually left the socket counts as
+        // "awaiting confirmation"; transient frames need no tracking.
+        const f = frame as { type?: string; seq?: number; event?: { kind?: string } };
+        if (f && f.type === "event" && typeof f.seq === "number" && f.event?.kind) {
+          try {
+            if (classOf(f.event.kind as never) === "canonical") this.lastUnackedSent = Math.max(this.lastUnackedSent, f.seq);
+          } catch {
+            /* unknown kind: not canonical-durable, ignore */
+          }
         }
       },
     });
@@ -345,6 +355,7 @@ export class Lifecycle {
       const ok = this.outbox.tryEnqueue(kind, payload);
       this.updatePending();
       if (this.outbox.resyncRequired && this.worker) this.worker.requestSnapshot("resync");
+      this.worker?.kick();
       return ok;
     } catch {
       return false; // a normalize/enqueue throw must never propagate into pi
@@ -460,7 +471,7 @@ export class Lifecycle {
       model: this.model ?? null,
       thinking_level: this.thinkingLevel ?? null,
       connected_since_ms: this.connectedSince,
-      last_ack_seq: this.lastAckSeq,
+      last_unacked_sent: this.lastUnackedSent,
       outbox: { ...this.outbox.counters(), records: this.outbox.size, bytes: this.outbox.byteSize },
       send_buffer: this.sendBuffer.length,
       status: this.status.snapshot(),
