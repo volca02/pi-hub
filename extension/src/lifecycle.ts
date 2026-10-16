@@ -16,6 +16,7 @@
  *    and clears the footer. Cleanup is idempotent.
  */
 
+import { hostname as osHostname } from "node:os";
 import { loadConfig, type LoadedConfig } from "./config.ts";
 import { ConnectionWorker, type TickHandle, type WebSocketFactory } from "./connection.ts";
 import { Outbox, type OutboxRecord } from "./outbox.ts";
@@ -589,20 +590,10 @@ function randomHex(n: number): string {
 
 function hostname(): string {
   try {
-    const req = (globalThis as { require?: (m: string) => any }).require;
-    if (req) {
-      const os = req("node:os");
-      const h = typeof os?.hostname === "function" ? String(os.hostname()) : "";
-      if (h) return h;
-    }
+    const h = osHostname();
+    if (h) return h;
   } catch {
-    /* fall through to env */
-  }
-  try {
-    const bun = (globalThis as { Bun?: { hostname?: string } }).Bun;
-    if (bun?.hostname) return bun.hostname;
-  } catch {
-    /* fall through to env */
+    /* environment below us */
   }
   try {
     const env = typeof process !== "undefined" ? process.env?.HOSTNAME : undefined;
