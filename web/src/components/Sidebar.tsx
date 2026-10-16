@@ -141,7 +141,10 @@ export default function Sidebar({
       if (needle && count === 0) continue;
       out.push({ machine, live, list, count });
     }
-    out.sort((a, b) => Number(b.live) - Number(a.live) || a.machine.localeCompare(b.machine));
+    // Purely alphabetical: a live-first order made whole machine groups hop
+    // when their last runtime blinked offline/online. The Dot already shows
+    // liveness in place.
+    out.sort((a, b) => a.machine.localeCompare(b.machine));
     return out;
   }, [installations, byInstall, needle]);
 
