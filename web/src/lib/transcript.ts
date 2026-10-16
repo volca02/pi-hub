@@ -18,7 +18,7 @@ export interface TranscriptItem {
   seq: number;
   ts: string;
   /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
-  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "user.queued" | "error";
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "error";
   /* message */
   messageId?: string;
   role?: string;
@@ -184,18 +184,8 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       } else {
         items.push(it);
       }
-      if (it.role === "user") {
-        // The queued chip this echo replaces leaves the transcript (FIFO by
-        // text match; identical texts consume the oldest).
-        const text = transcriptText(it);
-        const idx = items.findIndex(
-          (x) =>
-            x.kind === "user.queued" &&
-            typeof x.payload?.text === "string" &&
-            String(x.payload.text).slice(0, 200) === text.slice(0, 200),
-        );
-        if (idx >= 0) items.splice(idx, 1);
-      }
+      // (queue chips are a single agent.queue snapshot item: retired per
+      // message chips are gone, so there is nothing to reconcile here)
       break;
     }
     case "tool.start": {
@@ -301,14 +291,9 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       }
       break;
     }
-    case "user.queued": {
-      // render only fresh reports (api:1 = current extension, transient);
-      // legacy canonical rows from old extensions stay dead forever
-      if ((p as { api?: unknown }).api === 1) {
-        items.push({ ...newItem(ev, "user.queued"), payload: p });
-      }
+    case "user.queued":
+      // retired: pi's agent.queue digest snapshot is the only queue truth
       break;
-    }
     case "history.snapshot": {
       // Server re-synthesizes snapshots as message.end / tool.end rows, but a raw
       // snapshot may reach the browser: replace the live transcript authoritatively.
@@ -337,7 +322,7 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
   // queue display: their position in the event stream would otherwise strand
   // them above everything streamed after they were queued.
   let pinned = items;
-  const chip = (i: TranscriptItem) => i.kind === "user.queued" || i.kind === "agent.queue";
+  const chip = (i: TranscriptItem) => i.kind === "agent.queue";
   if (items.some(chip)) {
     pinned = items.filter((i) => !chip(i)).concat(items.filter(chip));
   }

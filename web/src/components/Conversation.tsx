@@ -153,17 +153,14 @@ export default function Conversation({
       ),
     [transcript],
   );
-  /* pi's queue_update stamp is the authority once live for this session:
-     dispatched prompts show as queue items or as pi working, so only the
-     hub-side backlog (not yet delivered) still deserves an echo */
-  const agentQueueLive = transcript.items.some((i) => i.kind === "agent.queue");
+  /* pi's queue_update stamp is the sole queue truth once delivered: pi
+     shows queued items itself. Only the hub-side backlog (not yet handed to
+     pi) deserves an echo here. */
   const queued = commands
     .filter(
       (c) =>
         c.kind === "prompt" &&
-        (agentQueueLive
-          ? ["pending", "dispatched"].includes(c.status)
-          : ["pending", "dispatched", "acknowledged", "executing"].includes(c.status)) &&
+        ["pending", "dispatched"].includes(c.status) &&
         !userBubbles.has(normText(typeof c.payload?.text === "string" ? c.payload.text : "")),
     )
     .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
@@ -243,18 +240,7 @@ export default function Conversation({
         ) : null}
 
         {transcript.items
-          .filter(
-            (i) =>
-              /* with pi's queue authority live, legacy user.queued chips are
-                 redundant at best; without a command match QueuedEcho already
-                 shows that one (same command, same text) */
-              !(
-                i.kind === "user.queued" &&
-                (agentQueueLive ||
-                  (i.payload?.command_id &&
-                    commands.some((c) => c.id === i.payload?.command_id)))
-              ),
-          )
+
           .map((item) => (
             <Item key={item.key} item={item} />
           ))}
@@ -289,16 +275,11 @@ export default function Conversation({
 function QueuedEcho({ cmd, onCancel }: { cmd: Command; onCancel: () => void }) {
   const text = typeof cmd.payload?.text === "string" ? (cmd.payload.text as string) : "";
   const sending = cmd.status !== "pending";
-  /* pi reports the real delivery mode once it has the message */
-  const mode = typeof cmd.payload?._mode === "string" ? cmd.payload._mode : "";
-  const label =
-    mode === "steer"
-      ? "steering pi"
-      : mode === "followUp"
-        ? "follow-up queued in pi"
-        : sending
-          ? `sent to pi · ${cmd.status === "executing" ? "running" : "waiting for turn"}`
-          : `queued${typeof cmd.position === "number" ? ` · #${cmd.position}` : ""}`;
+  // only the undelivered hub backlog echoes here; once pi has the message its
+  // agent.queue stamp owns the UI, so there is no mode guessing left
+  const label = sending
+    ? "sent to pi"
+    : `queued${typeof cmd.position === "number" ? ` · #${cmd.position}` : ""}`;
   return (
     <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
       <div className="flex items-center gap-2">
@@ -338,11 +319,6 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
           <div className="h-px flex-1 bg-violet-500/30" />
         </div>
       );
-    case "user.queued": {
-      const t = typeof item.payload?.text === "string" ? (item.payload.text as string) : "";
-      const mode = item.payload?.mode === "steer" ? "steering pi" : "follow-up queued in pi";
-      return <QueueChip label={`${mode} · typed in pi`} text={t} ts={fmtTime(item.ts)} />;
-    }
     case "agent.queue": {
       /* pi's authoritative snapshot: newest stamp replaced the old one, so
          this always shows pi's actual queue and nothing else */
@@ -403,13 +379,12 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
   }
 }
 
-function QueueChip({ label, text, ts }: { label: string; text: string; ts?: string }) {
+function QueueChip({ label, text }: { label: string; text: string }) {
   return (
     <div className="rounded-lg border border-dashed border-indigo-400/50 bg-indigo-500/5 px-2.5 py-1.5">
       <span className="meta inline-flex items-center gap-1.5 text-indigo-500 dark:text-indigo-400">
         <Icon kind="hourglass" className="size-3" />
         {label}
-        {ts ? ` · ${ts}` : ""}
       </span>
       <p className="msg mt-0.5 line-clamp-3 text-zinc-600 dark:text-zinc-400">{text}</p>
     </div>

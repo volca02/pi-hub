@@ -296,47 +296,6 @@ pub async fn complete_by_tag(st: &AppState, command_id: &str) {
     }
 }
 
-/// pi reported the delivery mode of a queued prompt (follow-up vs steer):
-/// stamp it onto the command so the web echo says "Follow-up queued" /
-/// "Steering pi" instead of a generic "sending".
-pub async fn stamp_command_mode(st: &AppState, command_id: &str, mode: &str) {
-    let affected = sqlx::query(
-        "UPDATE commands SET payload = json_set(payload, '$._mode', ?2)
-         WHERE id = ?1 AND status IN ('dispatched','acknowledged','executing')",
-    )
-    .bind(command_id)
-    .bind(mode)
-    .execute(&st.pool)
-    .await
-    .unwrap_or_default()
-    .rows_affected();
-    if affected > 0 {
-        publish_command(st, command_id).await;
-    }
-}
-
-/// Same, joined by prompt text (user.queued events from pi's own input path
-/// carry no command_id; the hub-issued one whose text matches is theirs).
-pub async fn stamp_command_mode_by_text(st: &AppState, session_id: &str, text: &str, mode: &str) {
-    let text = text.trim();
-    if text.is_empty() {
-        return;
-    }
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM commands WHERE session_id = ?1 AND kind = 'prompt'
-           AND status IN ('dispatched','acknowledged','executing')
-           AND json_extract(payload, '$._mode') IS NULL
-           AND TRIM(json_extract(payload, '$.text')) = ?2",
-    )
-    .bind(session_id)
-    .bind(text)
-    .fetch_all(&st.pool)
-    .await
-    .unwrap_or_default();
-    for id in ids {
-        stamp_command_mode(st, &id, mode).await;
-    }
-}
 
 /// Dispatch every session that has pending commands (15s safety tick).
 pub async fn dispatch_all(st: &AppState) {
