@@ -268,7 +268,14 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     default:
       break; // unknown kind: ignore rather than break the transcript
   }
-  return { items, busy, gap };
+  // Pending chips always sit at the bottom of the transcript, like pi's TUI
+  // queue display: their position in the event stream would otherwise strand
+  // them above everything streamed after they were queued.
+  let pinned = items;
+  if (items.some((i) => i.kind === "user.queued")) {
+    pinned = items.filter((i) => i.kind !== "user.queued").concat(items.filter((i) => i.kind === "user.queued"));
+  }
+  return { items: pinned, busy, gap };
 }
 
 function snapshotItems(ev: EventRow, keep: TranscriptItem[]): TranscriptItem[] {
