@@ -138,6 +138,7 @@ export interface ToolEndPayload {
 }
 export interface AgentStatePayload {
   busy: boolean;
+  err?: string;
 }
 export interface SessionMetaPayload {
   name?: string;
