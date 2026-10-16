@@ -18,7 +18,7 @@ export interface TranscriptItem {
   seq: number;
   ts: string;
   /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
-  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "error";
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "error";
   /* message */
   messageId?: string;
   role?: string;
@@ -224,6 +224,10 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       items.push({ ...newItem(ev, "session.meta"), payload: p });
       break;
     }
+    case "session.compact": {
+      items.push({ ...newItem(ev, "session.compact"), payload: p });
+      break;
+    }
     case "history.snapshot": {
       // Server re-synthesizes snapshots as message.end / tool.end rows, but a raw
       // snapshot may reach the browser: replace the live transcript authoritatively.
@@ -231,8 +235,14 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     }
     case "history.gap": {
       const gp = p as unknown as HistoryGapPayload;
-      gap = true;
-      items.push({ ...newItem(ev, "history.gap"), gap: { from: gp.from, to: gp.to } });
+      // Legacy rows: compaction used to be reported as a gap with dummy
+      // seq 0 -> 0. Real gaps carry an actual seq range (from < to).
+      if (gp.from === 0 && gp.to === 0) {
+        items.push({ ...newItem(ev, "session.compact"), payload: { reason: "manual" } });
+      } else {
+        gap = true;
+        items.push({ ...newItem(ev, "history.gap"), gap: { from: gp.from, to: gp.to } });
+      }
       break;
     }
     case "error": {
@@ -248,7 +258,8 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
 function snapshotItems(ev: EventRow, keep: TranscriptItem[]): TranscriptItem[] {
   const snap = asObj(ev.payload) as unknown as HistorySnapshotPayload;
   const out: TranscriptItem[] = keep.filter(
-    (i) => i.kind === "history.gap" || i.kind === "agent.state" || i.kind === "session.meta",
+    (i) =>
+      i.kind === "history.gap" || i.kind === "session.compact" || i.kind === "agent.state" || i.kind === "session.meta",
   );
   const msgs = Array.isArray(snap.messages) ? snap.messages : [];
   let n = 0;

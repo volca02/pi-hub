@@ -194,6 +194,16 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
           history gap: seq {item.gap?.from} → {item.gap?.to}
         </div>
       );
+    case "session.compact":
+      return (
+        <div className="my-1 flex items-center gap-2" title="context was compacted by pi">
+          <div className="h-px flex-1 bg-violet-500/30" />
+          <span className="mono text-[10px] text-violet-600 dark:text-violet-400">
+            ⧉ compacted{typeof item.payload?.reason === "string" ? ` · ${item.payload.reason}` : ""} · {fmtTime(item.ts)}
+          </span>
+          <div className="h-px flex-1 bg-violet-500/30" />
+        </div>
+      );
     case "error":
       return (
         <div className="mono rounded border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11px] text-red-600 dark:text-red-400">
@@ -293,7 +303,7 @@ function ToolItem({ item }: { item: TranscriptItem }) {
       )}
     >
       <Collapsible
-        defaultOpen={false}
+        defaultOpen={true}
         summary={
           <span className="flex min-w-0 items-center gap-1.5">
             <span className="mono text-[11px] font-semibold text-sky-700 dark:text-sky-400">

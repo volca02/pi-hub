@@ -163,6 +163,9 @@ export interface HistoryGapPayload {
   from: number;
   to: number;
 }
+export interface SessionCompactPayload {
+  reason?: string;
+}
 
 /* ---------- browser ws ---------- */
 

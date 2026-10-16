@@ -196,11 +196,14 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
 
   pi.on(
     "session_compact",
-    safe("session_compact", (_event, ctx) => {
-      // Compaction changes the authoritative history: refresh snapshot via resync.
+    safe("session_compact", (event, ctx) => {
+      // Compaction changes the authoritative history: mark the boundary and
+      // refresh snapshot via resync. A real `history.gap` would claim data
+      // loss, which did not happen - the transcript was rewritten on purpose.
       lc.captureContext(ctx);
       lc.bindSessionManager(ctx.sessionManager);
-      lc.enqueue("history.gap", { from: 0, to: 0 });
+      const reason = (event as { reason?: string } | undefined)?.reason ?? "manual";
+      lc.enqueue("session.compact", { reason });
       lc.outbox.resyncRequired = true;
     }),
   );
