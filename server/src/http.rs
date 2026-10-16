@@ -16,6 +16,12 @@ use crate::error::{sqlx_err, ApiError, JsonLimited};
 use crate::model::*;
 use crate::state::AppState;
 
+/// Embedded extension sources, served so `curl | sh` installs work against
+/// a running hub without a repo checkout.
+#[derive(Embed)]
+#[folder = "../extension/src"]
+struct ExtSrc;
+
 /// Embedded SPA build (`web/dist`).
 #[derive(Embed)]
 #[folder = "../web/dist"]
@@ -49,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(h_readyz))
         .route("/version", get(h_version))
         .route("/install.sh", get(h_install_sh))
+        .route("/ext/src/{name}", get(h_ext_src))
         .route("/agent/ws", get(crate::ws_agent::h_agent_ws))
         .route("/browser/ws", get(crate::ws_browser::h_browser_ws));
 
@@ -1542,6 +1549,30 @@ async fn h_install_sh(State(st): State<AppState>) -> Response {
         .unwrap()
 }
 
+async fn h_ext_src(axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    // Plain filenames only ("index.ts"); no nested paths, dotfiles other than
+    // the declared .d.ts, or traversal shapes.
+    let ok = name.ends_with(".ts")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !ok {
+        return ApiError::not_found("not_found").into_response();
+    }
+    match ExtSrc::get(&name) {
+        Some(f) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(f.data.into_owned()))
+            .unwrap(),
+        None => ApiError::not_found("not_found").into_response(),
+    }
+}
+
 // ---- SPA ----
 
 fn serve_embedded(path: &str) -> Option<Response> {
@@ -1626,6 +1657,32 @@ mod spa_fallback_tests {
             .oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap()
+    }
+
+    async fn ext_call(uri: &str) -> Response {
+        Router::new()
+            .route("/ext/src/{name}", get(h_ext_src))
+            .oneshot(Request::builder().method(Method::GET).uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ext_source_is_served() {
+        let res = ext_call("http://x/ext/src/index.ts").await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ext_unknown_file_is_404() {
+        let res = ext_call("http://x/ext/src/nope.ts").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn ext_traversal_is_404() {
+        let res = ext_call("http://x/ext/src/..%2Fmain.rs").await;
+        assert_ne!(res.status(), StatusCode::OK);
     }
 
     // A double-prefixed client path used to return index.html with status 200,

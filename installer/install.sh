@@ -119,7 +119,10 @@ elif [ -d "$SCRIPT_DIR/../extension/src" ]; then
     SRC_DIR="$SCRIPT_DIR/../extension/src"
     SRC_PKG="$SCRIPT_DIR/../extension/package.json"
 else
-    die "set PI_HUB_EXT_DIR or PI_HUB_EXT_URL (or run from the pi-hub checkout)"
+    # Piped/curled run with no checkout: fetch sources from the hub itself.
+    command -v curl >/dev/null 2>&1 || die "curl not found for extension download"
+    SRC_URL="${ENDPOINT%/}/api/v1/ext/src"
+    SRC_PKG=""
 fi
 
 FILES="index.ts config.ts protocol.ts outbox.ts connection.ts lifecycle.ts events.ts dispatch.ts status.ts doctor.ts setup.ts pi-shim.d.ts"
