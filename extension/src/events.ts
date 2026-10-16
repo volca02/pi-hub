@@ -1,0 +1,463 @@
+/**
+ * Pi event adapters: synchronous normalize + outbox enqueue only (spec 5.2).
+ *
+ * Nothing here awaits or performs I/O. Every handler body is wrapped so that a
+ * normalization throw can never propagate into pi.
+ */
+
+import type { Lifecycle } from "./lifecycle.ts";
+import type { HistoryMessage } from "./protocol.ts";
+import { takePendingRemotePromptCmd } from "./lifecycle.ts";
+import type { ExtensionAPIT, ExtensionContextT, SessionEntryT, AgentMessageT } from "./pi-shim.js";
+
+const MAX_ARGS_BYTES = 4 * 1024; // tool.start args cap (contract)
+const MAX_OUTPUT_BYTES = 16 * 1024; // tool.end output cap (contract)
+const MAX_SNAPSHOT_MESSAGES = 400;
+const MAX_SNAPSHOT_TEXT = 8 * 1024;
+const MAX_SNAPSHOT_TOTAL = 6 * 1024 * 1024;
+
+function truncate(s: string, max: number): string {
+  if (s.length <= max) return s;
+  return s.slice(0, max) + "...[truncated]";
+}
+
+function textOf(content: unknown): string {
+  try {
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      const parts: string[] = [];
+      for (const c of content) {
+        if (c && typeof c === "object") {
+          const cc = c as { type?: string; text?: string };
+          if (cc.type === "text" && typeof cc.text === "string") parts.push(cc.text);
+        }
+      }
+      return parts.join("\n");
+    }
+  } catch {
+    /* defensive */
+  }
+  return "";
+}
+
+function thinkingOf(content: unknown): string | undefined {
+  try {
+    if (Array.isArray(content)) {
+      const parts: string[] = [];
+      for (const c of content) {
+        if (c && typeof c === "object") {
+          const cc = c as { type?: string; thinking?: string };
+          if (cc.type === "thinking" && typeof cc.thinking === "string") parts.push(cc.thinking);
+        }
+      }
+      if (parts.length) return parts.join("\n");
+    }
+  } catch {
+    /* defensive */
+  }
+  return undefined;
+}
+
+function toolCallsOf(content: unknown): Array<{ id: string; name: string; arguments: unknown }> {
+  const out: Array<{ id: string; name: string; arguments: unknown }> = [];
+  try {
+    if (Array.isArray(content)) {
+      for (const c of content) {
+        if (c && typeof c === "object") {
+          const cc = c as { type?: string; id?: string; name?: string; arguments?: unknown };
+          if (cc.type === "toolCall" && typeof cc.id === "string") {
+            out.push({ id: cc.id, name: String(cc.name ?? "tool"), arguments: cc.arguments });
+          }
+        }
+      }
+    }
+  } catch {
+    /* defensive */
+  }
+  return out;
+}
+
+function roleOf(msg: AgentMessageT | undefined): "user" | "assistant" | "toolResult" | "other" {
+  const r = (msg as { role?: unknown } | undefined)?.role;
+  if (r === "user" || r === "assistant" || r === "toolResult") return r;
+  return "other";
+}
+
+/** Track the current assistant message's tool calls so tool.* can carry message_id. */
+export class MessageIndex {
+  private byToolCall = new Map<string, string>();
+
+  noteAssistant(messageId: string, content: unknown): void {
+    for (const tc of toolCallsOf(content)) this.byToolCall.set(tc.id, messageId);
+  }
+
+  messageIdFor(toolCallId: string): string {
+    return this.byToolCall.get(toolCallId) ?? "";
+  }
+
+  clear(): void {
+    this.byToolCall.clear();
+  }
+}
+
+export interface RegisteredHandlers {
+  index: MessageIndex;
+}
+
+/** Register all pi.on handlers. Must be called from the extension factory. */
+export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): RegisteredHandlers {
+  const index = new MessageIndex();
+
+  const safe =
+    (name: string, fn: (event: any, ctx: ExtensionContextT) => void) =>
+    (event: any, ctx: ExtensionContextT): void => {
+      try {
+        fn(event, ctx);
+      } catch (e) {
+        try {
+          lc.setLastError(`handler ${name} failed: ${(e as Error).message}`);
+        } catch {
+          /* never throw into pi */
+        }
+      }
+    };
+
+  pi.on(
+    "session_start",
+    safe("session_start", (_event, ctx) => {
+      index.clear();
+      lc.onSessionStart(pi, ctx);
+      lc.bindSessionManager(ctx.sessionManager, ctx.model?.id, ctx.thinkingLevel);
+    }),
+  );
+
+  pi.on(
+    "session_shutdown",
+    safe("session_shutdown", () => {
+      lc.onSessionShutdown();
+    }),
+  );
+
+  pi.on(
+    "session_info_changed",
+    safe("session_info_changed", (event, ctx) => {
+      lc.captureContext(ctx);
+      lc.bindSessionManager(ctx.sessionManager);
+      lc.setSessionMeta({ name: typeof event.name === "string" ? event.name : undefined });
+    }),
+  );
+
+  pi.on(
+    "session_compact",
+    safe("session_compact", (_event, ctx) => {
+      // Compaction changes the authoritative history: refresh snapshot via resync.
+      lc.captureContext(ctx);
+      lc.bindSessionManager(ctx.sessionManager);
+      lc.enqueue("history.gap", { from: 0, to: 0 });
+      lc.outbox.resyncRequired = true;
+    }),
+  );
+
+  pi.on(
+    "agent_start",
+    safe("agent_start", (_event, ctx) => {
+      lc.captureContext(ctx);
+      lc.setBusy(true);
+    }),
+  );
+
+  pi.on(
+    "agent_end",
+    safe("agent_end", (_event, ctx) => {
+      lc.captureContext(ctx);
+      lc.setBusy(false);
+    }),
+  );
+
+  pi.on(
+    "agent_settled",
+    safe("agent_settled", (_event, ctx) => {
+      lc.captureContext(ctx);
+      lc.setBusy(false);
+    }),
+  );
+
+  pi.on(
+    "message_start",
+    safe("message_start", (event, ctx) => {
+      const role = roleOf(event.message);
+      if (role === "other") return;
+      if (role === "toolResult") return; // tool.end covers tool results
+      const msg = event.message as { timestamp?: number; content?: unknown };
+      const id = messageId(msg, ctx);
+      if (role === "assistant") index.noteAssistant(id, msg.content);
+      lc.enqueue("message.start", { message_id: id, role });
+    }),
+  );
+
+  pi.on(
+    "message_update",
+    safe("message_update", (event, ctx) => {
+      // Payload is { message, assistantMessageEvent? }. Normalize defensively:
+      // only text/thinking deltas become message.delta frames.
+      const ame = event.assistantMessageEvent;
+      if (!ame || typeof ame.type !== "string") return;
+      const delta = typeof ame.delta === "string" ? ame.delta : undefined;
+      if (delta === undefined || delta.length === 0) return;
+      let block: "text" | "thinking" | undefined;
+      if (ame.type === "text_delta") block = "text";
+      else if (ame.type === "thinking_delta") block = "thinking";
+      if (!block) return;
+      const msg = event.message as { timestamp?: number; content?: unknown };
+      const id = messageId(msg, ctx);
+      lc.enqueue("message.delta", { message_id: id, block, text: delta });
+    }),
+  );
+
+  pi.on(
+    "message_end",
+    safe("message_end", (event, ctx) => {
+      const role = roleOf(event.message);
+      const msg = event.message as {
+        timestamp?: number;
+        content?: unknown;
+        model?: string;
+        usage?: { input?: number; output?: number; cost?: { total?: number } };
+        provider?: string;
+      };
+      if (role === "toolResult") return;
+      if (role === "other") return;
+      const id = messageId(msg, ctx);
+      if (role === "assistant") index.noteAssistant(id, msg.content);
+      const payload: Record<string, unknown> = {
+        message_id: id,
+        role,
+        text: truncate(textOf(msg.content), MAX_SNAPSHOT_TEXT),
+      };
+      const thinking = thinkingOf(msg.content);
+      if (thinking) payload.thinking = truncate(thinking, MAX_SNAPSHOT_TEXT);
+      if (typeof msg.model === "string") payload.model = msg.model;
+      if (msg.usage && typeof msg.usage === "object") {
+        payload.usage = {
+          input: Number(msg.usage.input) || 0,
+          output: Number(msg.usage.output) || 0,
+          cost: Number(msg.usage.cost?.total) || 0,
+        };
+      }
+      if (role === "user") {
+        const cmdId = takePendingRemotePromptCmd();
+        if (cmdId) {
+          payload.source = "remote";
+          payload.command_id = cmdId;
+        }
+      }
+      lc.enqueue("message.end", payload);
+    }),
+  );
+
+  pi.on(
+    "tool_execution_start",
+    safe("tool_execution_start", (event, ctx) => {
+      let args = "";
+      try {
+        args = JSON.stringify(event.args ?? {});
+      } catch {
+        args = "{}";
+      }
+      lc.enqueue("tool.start", {
+        tool_call_id: String(event.toolCallId ?? ""),
+        message_id: index.messageIdFor(String(event.toolCallId ?? "")),
+        name: String(event.toolName ?? "tool"),
+        args: truncate(args, MAX_ARGS_BYTES),
+      });
+    }),
+  );
+
+  pi.on(
+    "tool_execution_update",
+    safe("tool_execution_update", (event) => {
+      let text = "";
+      try {
+        text = typeof event.partialResult === "string" ? event.partialResult : JSON.stringify(event.partialResult ?? "");
+      } catch {
+        text = "";
+      }
+      lc.enqueue("tool.update", {
+        tool_call_id: String(event.toolCallId ?? ""),
+        name: String(event.toolName ?? "tool"),
+        text: truncate(text, 4096),
+      });
+    }),
+  );
+
+  pi.on(
+    "tool_execution_end",
+    safe("tool_execution_end", (event) => {
+      let output = "";
+      try {
+        output = typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
+      } catch {
+        output = "";
+      }
+      lc.enqueue("tool.end", {
+        tool_call_id: String(event.toolCallId ?? ""),
+        message_id: index.messageIdFor(String(event.toolCallId ?? "")),
+        name: String(event.toolName ?? "tool"),
+        is_error: Boolean(event.isError),
+        output: truncate(output, MAX_OUTPUT_BYTES),
+      });
+    }),
+  );
+
+  pi.on(
+    "model_select",
+    safe("model_select", (event, ctx) => {
+      lc.captureContext(ctx);
+      const id = event.model && typeof event.model.id === "string" ? event.model.id : undefined;
+      lc.bindSessionManager(ctx.sessionManager, id);
+      if (id) lc.setSessionMeta({ model: id });
+    }),
+  );
+
+  pi.on(
+    "thinking_level_select",
+    safe("thinking_level_select", (event, ctx) => {
+      lc.captureContext(ctx);
+      lc.bindSessionManager(ctx.sessionManager, undefined, String(event.level ?? ""));
+      lc.setSessionMeta({ thinking_level: String(event.level ?? "") });
+    }),
+  );
+
+  return { index };
+}
+
+/**
+ * Stable message id: pi messages have no id field in the payload we receive,
+ * so we derive one from role+timestamp+content-hash of the leading text. This
+ * is stable between message_start/update/end for the same message object and
+ * matches the history snapshot derivation below.
+ */
+function messageId(msg: { role?: string; timestamp?: number; content?: unknown } | undefined, _ctx: ExtensionContextT): string {
+  try {
+    const role = msg?.role ?? "unknown";
+    const ts = typeof msg?.timestamp === "number" ? msg.timestamp : 0;
+    const head = textOf(msg?.content).slice(0, 48);
+    return `${role}_${ts}_${simpleHash(head).toString(16)}`;
+  } catch {
+    return `msg_0`;
+  }
+}
+
+function simpleHash(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Build a history.snapshot payload from ctx.sessionManager.getBranch().
+ * Size-capped; compaction boundaries reset the flattened view (only the
+ * entries after the last compaction entry plus the summary are sent).
+ */
+export function buildSnapshot(
+  sm: { getBranch: (fromId?: string) => SessionEntryT[] },
+  model?: string,
+  thinkingLevel?: string,
+): { messages: HistoryMessage[]; model?: string; thinking_level?: string } {
+  void model;
+  void thinkingLevel;
+  const entries = sm.getBranch() ?? [];
+  let startIdx = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type === "compaction") {
+      startIdx = i;
+      break;
+    }
+  }
+  const messages: HistoryMessage[] = [];
+  let total = 0;
+  for (let i = startIdx; i < entries.length && messages.length < MAX_SNAPSHOT_MESSAGES; i++) {
+    const e = entries[i];
+    try {
+      if (e.type === "compaction") {
+        const ce = e as { summary?: string; timestamp?: string };
+        const text = truncate(String(ce.summary ?? ""), MAX_SNAPSHOT_TEXT);
+        if (text) push({ role: "assistant", text: `[compaction summary] ${text}`, ts_ms: dateMs(ce.timestamp) });
+        continue;
+      }
+      if (e.type !== "message") continue;
+      const msg = (e as { message?: AgentMessageT }).message;
+      if (!msg) continue;
+      const role = roleOf(msg);
+      const ts = msgTs(msg);
+      if (role === "user") {
+        push({ role: "user", text: truncate(textOf((msg as { content?: unknown }).content), MAX_SNAPSHOT_TEXT), ts_ms: ts });
+      } else if (role === "assistant") {
+        const content = (msg as { content?: unknown }).content;
+        const m: HistoryMessage = {
+          role: "assistant",
+          text: truncate(textOf(content), MAX_SNAPSHOT_TEXT),
+          ts_ms: ts,
+        };
+        const th = thinkingOf(content);
+        if (th) m.thinking = truncate(th, 2048);
+        push(m);
+        for (const tc of toolCallsOf(content)) {
+          let args = "";
+          try {
+            args = JSON.stringify(tc.arguments ?? {});
+          } catch {
+            args = "{}";
+          }
+          push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.name,
+            text: "",
+            args_summary: truncate(args, 512),
+            ts_ms: ts,
+          });
+        }
+      } else if (role === "toolResult") {
+        const tr = msg as unknown as { toolCallId?: string; toolName?: string; content?: unknown; isError?: boolean };
+        push({
+          role: "tool",
+          tool_call_id: String(tr.toolCallId ?? ""),
+          name: String(tr.toolName ?? "tool"),
+          text: truncate(textOf(tr.content), MAX_SNAPSHOT_TEXT),
+          is_error: Boolean(tr.isError),
+          ts_ms: ts,
+        });
+      }
+    } catch {
+      /* skip malformed entry */
+    }
+  }
+  return { messages };
+
+  function push(m: HistoryMessage): void {
+    total += m.text.length + (m.thinking?.length ?? 0);
+    if (total > MAX_SNAPSHOT_TOTAL) return;
+    messages.push(m);
+  }
+}
+
+function msgTs(msg: unknown): number | undefined {
+  try {
+    const t = (msg as { timestamp?: unknown }).timestamp;
+    if (typeof t === "number" && Number.isFinite(t)) return t;
+    if (typeof t === "string") return dateMs(t);
+  } catch {
+    /* defensive */
+  }
+  return undefined;
+}
+
+function dateMs(s: string | undefined): number | undefined {
+  if (!s) return undefined;
+  const n = Date.parse(s);
+  return Number.isFinite(n) ? n : undefined;
+}

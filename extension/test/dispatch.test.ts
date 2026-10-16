@@ -1,0 +1,73 @@
+import { expect, test } from "bun:test";
+import { Dispatch } from "../src/dispatch.ts";
+import type { CommandExecuteFrame } from "../src/protocol.ts";
+
+function frame(over: Partial<CommandExecuteFrame> = {}): CommandExecuteFrame {
+  return {
+    v: 1,
+    type: "command.execute",
+    command_id: "cmd_" + Math.random().toString(16).slice(2, 10),
+    target: { installation_id: "inst_1", native_session_id: "sess_1", runtime_id: "rt_1" },
+    command: "prompt",
+    payload: { text: "hello" },
+    ...over,
+  };
+}
+
+const vctx = { runtimeId: "rt_1", nativeSessionId: "sess_1", capabilities: ["prompt", "interrupt", "compact", "set_thinking"] };
+
+test("valid prompt command passes validation", () => {
+  const d = new Dispatch();
+  expect(d.validate(frame(), vctx)).toEqual({ ok: true });
+});
+
+test("wrong session is rejected", () => {
+  const d = new Dispatch();
+  const v = d.validate(frame({ target: { native_session_id: "other", runtime_id: "rt_1" } }), vctx);
+  expect(v.ok).toBe(false);
+  expect((v as { reason: string }).reason).toContain("session");
+});
+
+test("wrong runtime is rejected", () => {
+  const d = new Dispatch();
+  const v = d.validate(frame({ target: { native_session_id: "sess_1", runtime_id: "rt_other" } }), vctx);
+  expect(v.ok).toBe(false);
+  expect((v as { reason: string }).reason).toContain("runtime");
+});
+
+test("unsupported capability is rejected (session_switch/new_session never advertised)", () => {
+  const d = new Dispatch();
+  for (const cmd of ["new_session", "switch_session", "set_model"]) {
+    const v = d.validate(frame({ command: cmd, payload: {} }), vctx);
+    expect(v.ok).toBe(false);
+    expect((v as { reason: string }).reason).toContain("unsupported");
+  }
+});
+
+test("dedup: same command_id twice is rejected the second time", () => {
+  const d = new Dispatch();
+  const f = frame({ command_id: "cmd_dup" });
+  expect(d.validate(f, vctx).ok).toBe(true);
+  const v = d.validate(f, vctx);
+  expect(v.ok).toBe(false);
+  expect((v as { reason: string }).reason).toContain("duplicate");
+});
+
+test("dedup set is bounded", () => {
+  const d = new Dispatch();
+  for (let i = 0; i < 1200; i++) d.validate(frame({ command_id: `cmd_${i}` }), vctx);
+  expect(d.seenCount()).toBeLessThanOrEqual(1000);
+});
+
+test("payload validation: prompt needs text, set_thinking needs level", () => {
+  const d = new Dispatch();
+  expect(d.validate(frame({ payload: {} }), vctx).ok).toBe(false);
+  expect(d.validate(frame({ command: "set_thinking", payload: {} }), vctx).ok).toBe(false);
+  expect(d.validate(frame({ command: "set_thinking", payload: { level: "high" } }), vctx).ok).toBe(true);
+  expect(d.validate(frame({ command: "interrupt", payload: {} }), vctx).ok).toBe(true);
+});
+
+test("missing current session rejects every command (never switch to satisfy)", () => {
+  const d = new Dispatch();
+  expect(d.validate(frame(), { ...vctx, nativeSessionId: "" }).ok).toBe(false);
+});

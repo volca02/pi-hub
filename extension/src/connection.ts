@@ -1,0 +1,523 @@
+/**
+ * Pure, dependency-injected WebSocket connection worker.
+ *
+ * All timers are supplied by the caller (pi's runtime / tests) so this module
+ * has no ambient side effects. Every async callback carries the generation
+ * token `gen`; callbacks from an obsolete generation are immediate no-ops.
+ *
+ * Contract (docs/internal-contract.md):
+ *   hello -> hello.ok (epoch, last_seq, needs_snapshot) ; replay buffered
+ *   canonicals with seq > hello.ok.last_seq; event.ack trims the buffer;
+ *   heartbeats every heartbeat_interval_ms; stale link if no server frame for
+ *   2.5 intervals; command.execute / snapshot.request are forwarded to deps.
+ */
+
+import {
+  buildEventFrame,
+  classOf,
+  decodeFrame,
+  encodeFrame,
+  EXTENSION_VERSION,
+  PROTOCOL_VERSION,
+  type CommandExecuteFrame,
+  type HelloOkFrame,
+  type InboundFrame,
+  type SessionMetaFrame,
+  type SnapshotRequestFrame,
+} from "./protocol.ts";
+import type { OutboxRecord } from "./outbox.ts";
+
+export interface WebSocketLike {
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: string, listener: (ev: any) => void): void;
+  readyState?: number;
+}
+
+export type WebSocketFactory = (url: string, opts: { headers: Record<string, string> }) => WebSocketLike;
+
+export interface TickHandle {
+  cancel(): void;
+}
+
+export interface ConnectionDeps {
+  wsUrl: string;
+  token: string;
+  runtimeId: string;
+  gen: number;
+  /** Current generation token getter; callbacks no-op when it changed. */
+  currentGen: () => number;
+  machineName: string;
+  piVersion: string;
+  capabilities: string[];
+  /** Plain session info captured from live contexts (never a ctx object). */
+  getActiveSession: () => SessionMetaFrame | null;
+  isBusy: () => boolean;
+  outboxStats: () => { events: number; bytes: number; droppedIntermediate: number; resyncRequired: boolean };
+  sendBuffer: OutboxRecord[];
+  /** Move records from the outbox into sendBuffer. Returns moved count. */
+  pumpOutbox: () => number;
+  /** Build a history snapshot frame (may be async; must never throw). */
+  buildSnapshot: (reason: "gap" | "cold" | "resync") => Promise<unknown | null>;
+  enqueueSnapshot: (payload: unknown) => void;
+  onCommand: (frame: CommandExecuteFrame) => void;
+  onState: (s: "connecting" | "auth" | "synced" | "syncing" | "offline" | "error" | "degraded") => void;
+  /** Called on close codes that mean the token is dead (4401/4403). */
+  onAuthFailure: (code: number) => void;
+  lastSeqSent: () => number;
+  setLastError: (msg: string) => void;
+  setConnectedSince: (ms: number | null) => void;
+  log: (msg: string) => void;
+  /** Low-level send (used for command.status frames). false when not connected. */
+  sendRaw?: (text: string) => boolean;
+  setTimeout: (fn: () => void, ms: number) => TickHandle;
+  now: () => number;
+  wsFactory: WebSocketFactory;
+  /** Test hook: inspect frames the worker sent. */
+  onSend?: (frame: unknown) => void;
+  /** Random source for reconnect backoff jitter (injectable for tests). */
+  random?: () => number;
+  onHelloOk?: (frame: HelloOkFrame) => void;
+}
+
+const BACKOFF_BASE_MS = 1000;
+const BACKOFF_CAP_MS = 30000;
+const DEFAULT_HEARTBEAT_MS = 15000;
+
+export class ConnectionWorker {
+  private ws: WebSocketLike | null = null;
+  private closed = false;
+  private helloTimer: TickHandle | null = null;
+  private heartbeatTimer: TickHandle | null = null;
+  private staleTimer: TickHandle | null = null;
+  private reconnectTimer: TickHandle | null = null;
+  private attempt = 0;
+  private heartbeatMs = DEFAULT_HEARTBEAT_MS;
+  private maxFrameBytes = 262144;
+  private lastSeq = 0; // highest seq we believe the server durably received (per hello.ok)
+  private seq = 0; // next seq to send (assigned at first send, monotonic per runtime)
+  private awaitingAck = false;
+  private helloOk: HelloOkFrame | null = null;
+  private needsSnapshot = false;
+  private snapshotInFlight = false;
+
+  private deps: ConnectionDeps;
+
+  constructor(deps: ConnectionDeps) {
+    this.deps = deps;
+  }
+
+  /** Start the worker. Idempotent-ish: call once per generation. */
+  start(): void {
+    if (this.closed) return;
+    this.connect();
+  }
+
+  /** Idempotent teardown. Clears all timers, closes socket. */
+  close(reason = "shutdown"): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.cancelTimers();
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.deps.setConnectedSince(null);
+    this.deps.log(`connection closed (${reason})`);
+  }
+
+  /** Ask the worker to request a snapshot ASAP (used by snapshot.request/resync). */
+  requestSnapshot(reason: "gap" | "cold" | "resync"): void {
+    if (this.closed) return;
+    this.needsSnapshot = true;
+    void this.maybeSendSnapshot(reason);
+  }
+
+  // -------------------------------------------------------------------------
+  // internals
+  // -------------------------------------------------------------------------
+
+  private alive(): boolean {
+    return !this.closed && this.deps.currentGen() === this.deps.gen;
+  }
+
+  private cancelTimers(): void {
+    for (const t of [this.helloTimer, this.heartbeatTimer, this.staleTimer, this.reconnectTimer]) {
+      if (t) t.cancel();
+    }
+    this.helloTimer = null;
+    this.heartbeatTimer = null;
+    this.staleTimer = null;
+    this.reconnectTimer = null;
+  }
+
+  private backoffMs(): number {
+    const cap = Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** Math.min(this.attempt, 10));
+    // full jitter
+    const rnd = this.deps.random ?? Math.random;
+    return rnd() * cap;
+  }
+
+  private connect(): void {
+    if (!this.alive()) return;
+    this.deps.onState("connecting");
+    let ws: WebSocketLike;
+    try {
+      ws = this.deps.wsFactory(this.deps.wsUrl, {
+        headers: { Authorization: `Bearer ${this.deps.token}` },
+      });
+    } catch (e) {
+      this.deps.setLastError(`websocket create failed: ${(e as Error).message}`);
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = ws;
+    ws.addEventListener("open", () => this.onOpen());
+    ws.addEventListener("message", (ev: any) => this.onMessage(ev));
+    ws.addEventListener("close", (ev: any) => this.onClose(ev));
+    ws.addEventListener("error", () => {
+      this.deps.setLastError("websocket error");
+    });
+    this.helloTimer = this.deps.setTimeout(() => {
+      if (!this.alive()) return;
+      if (!this.helloOk) {
+        this.deps.setLastError("handshake timeout");
+        this.destroySocket();
+        this.scheduleReconnect();
+      }
+    }, 10000);
+  }
+
+  private destroySocket(): void {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (!this.alive()) return;
+    this.cancelHeartbeat();
+    this.helloOk = null;
+    this.deps.setConnectedSince(null);
+    this.deps.onState("offline");
+    this.attempt++;
+    const wait = this.backoffMs();
+    this.reconnectTimer = this.deps.setTimeout(() => {
+      if (!this.alive()) return;
+      this.reconnectTimer = null;
+      this.connect();
+    }, wait);
+  }
+
+  private onOpen(): void {
+    if (!this.alive()) return;
+    this.deps.onState("auth");
+    const hello = {
+      v: PROTOCOL_VERSION as 1,
+      type: "hello" as const,
+      runtime_id: this.deps.runtimeId,
+      machine_name: this.deps.machineName,
+      extension_version: EXTENSION_VERSION,
+      pi_version: this.deps.piVersion,
+      capabilities: this.deps.capabilities,
+      last_seq: Math.max(this.deps.lastSeqSent(), this.lastSeq),
+      active_session: this.deps.getActiveSession(),
+    };
+    this.rawSend(hello);
+  }
+
+  private onMessage(ev: any): void {
+    if (!this.alive()) return;
+    const raw = ev && typeof ev === "object" && "data" in ev ? (ev as any).data : ev;
+    const frame: InboundFrame | undefined = decodeFrame(typeof raw === "string" ? raw : raw);
+    if (!frame) return;
+    this.armStaleTimer();
+    switch (frame.type) {
+      case "hello.ok":
+        this.onHelloOk(frame);
+        break;
+      case "event.ack":
+        this.onAck(frame.seq);
+        break;
+      case "heartbeat.ok":
+        // liveness proven by the stale timer reset above
+        break;
+      case "command.execute":
+        this.deps.onCommand(frame);
+        break;
+      case "snapshot.request":
+        this.needsSnapshot = true;
+        void this.maybeSendSnapshot(frame.reason === "cold" ? "cold" : "gap");
+        break;
+    }
+  }
+
+  private onHelloOk(frame: HelloOkFrame): void {
+    if (!this.alive()) return;
+    if (this.helloTimer) {
+      this.helloTimer.cancel();
+      this.helloTimer = null;
+    }
+    if (typeof frame.protocol === "number" && frame.protocol !== PROTOCOL_VERSION) {
+      this.deps.setLastError(`unsupported protocol ${frame.protocol} (want ${PROTOCOL_VERSION})`);
+      this.deps.onState("error");
+      this.close("protocol-mismatch");
+      return;
+    }
+    this.attempt = 0;
+    this.helloOk = frame;
+    this.deps.setConnectedSince(this.deps.now());
+    this.deps.onHelloOk?.(frame);
+    if (typeof frame.heartbeat_interval_ms === "number" && frame.heartbeat_interval_ms > 0) {
+      this.heartbeatMs = frame.heartbeat_interval_ms;
+    }
+    if (typeof frame.max_frame_bytes === "number" && frame.max_frame_bytes > 0) {
+      this.maxFrameBytes = frame.max_frame_bytes;
+    }
+    this.needsSnapshot = frame.needs_snapshot === true || this.needsSnapshot;
+
+    // Replay buffered un-acked records with seq > server durable cursor.
+    const durable = typeof frame.last_seq === "number" ? frame.last_seq : 0;
+    this.lastSeq = durable;
+    this.trimBuffer(durable);
+    this.seq = Math.max(this.seq, this.maxBufferedSeq(), durable);
+
+    // Send the oldest buffered record first, so the server sees a contiguous
+    // stream, then flush the rest of the queue.
+    this.pump();
+    this.sendHeartbeat();
+    this.startHeartbeat();
+    this.armStaleTimer();
+    this.updateSyncState();
+  }
+
+  private onAck(seq: number): void {
+    if (!this.alive()) return;
+    if (seq > this.lastSeq) {
+      this.lastSeq = seq;
+      this.trimBuffer(seq);
+    }
+    this.awaitingAck = false;
+    this.updateSyncState();
+    this.pump();
+  }
+
+  private trimBuffer(durableSeq: number): void {
+    const buf = this.deps.sendBuffer;
+    while (buf.length > 0) {
+      const first = buf[0];
+      if (typeof first.seq === "number" && first.seq <= durableSeq) {
+        buf.shift();
+      } else {
+        break;
+      }
+    }
+  }
+
+  private maxBufferedSeq(): number {
+    let max = 0;
+    for (const r of this.deps.sendBuffer) {
+      if (typeof r.seq === "number" && r.seq > max) max = r.seq;
+    }
+    return max;
+  }
+
+  /** Send buffered records (respecting max_frame_bytes), then pull from outbox. */
+  private pump(): void {
+    if (!this.alive() || !this.helloOk) return;
+    this.deps.pumpOutbox();
+    const session = this.deps.getActiveSession() ?? undefined;
+    const buf = this.deps.sendBuffer;
+    let sentAny = false;
+    while (buf.length > 0) {
+      const rec = buf[0];
+      // Drop presence records that were superseded while buffered (latest-wins).
+      if (rec.ev.class === "presence") {
+        const newer = buf.slice(1).some((r) => r.ev.kind === rec.ev.kind);
+        if (newer) {
+          buf.shift();
+          continue;
+        }
+      }
+      if (typeof rec.seq !== "number") rec.seq = ++this.seq;
+      const frame = buildEventFrame(this.deps.runtimeId, rec.seq, rec.ev, session);
+      const text = encodeFrame(frame);
+      if (text.length > this.maxFrameBytes) {
+        if (classOf(rec.ev.kind) === "canonical") {
+          this.deps.setLastError(`canonical event exceeds max_frame_bytes; requesting resync`);
+          this.needsSnapshot = true;
+          buf.shift(); // replaced by a snapshot
+        } else {
+          buf.shift();
+        }
+        continue;
+      }
+      this.rawSendRaw(text);
+      sentAny = true;
+      if (rec.ev.class !== "canonical") {
+        // transient events need no replay: drop from buffer once written
+        buf.shift();
+        continue;
+      }
+      if (!this.awaitingAck) {
+        // Wait for the ack of the oldest un-acked canonical before sending
+        // more canonicals. This bounds the buffer and keeps a clean replay
+        // cursor at the cost of one ack-RTT per durable event.
+        this.awaitingAck = true;
+        break;
+      }
+    }
+    if (sentAny) this.updateSyncState();
+    void this.maybeSendSnapshot("resync");
+  }
+
+  private async maybeSendSnapshot(reason: "gap" | "cold" | "resync"): Promise<void> {
+    if (!this.alive() || !this.helloOk || this.snapshotInFlight) return;
+    const resync = this.deps.outboxStats().resyncRequired;
+    if (!this.needsSnapshot && !resync) return;
+    this.snapshotInFlight = true;
+    try {
+      const payload = await this.deps.buildSnapshot(reason);
+      if (!this.alive()) return;
+      this.snapshotInFlight = false;
+      if (payload == null) return;
+      this.needsSnapshot = false;
+      this.deps.enqueueSnapshot(payload);
+      this.pump();
+    } catch (e) {
+      this.snapshotInFlight = false;
+      if (this.alive()) this.deps.setLastError(`snapshot build failed: ${(e as Error).message}`);
+    }
+  }
+
+  private sendHeartbeat(): void {
+    if (!this.alive() || !this.helloOk) return;
+    const stats = this.deps.outboxStats();
+    this.rawSend({
+      v: PROTOCOL_VERSION as 1,
+      type: "heartbeat" as const,
+      runtime_id: this.deps.runtimeId,
+      ts: Math.floor(this.deps.now() / 1000),
+      busy: this.deps.isBusy(),
+      outbox_events: stats.events + this.deps.sendBuffer.length,
+      outbox_bytes: stats.bytes,
+      dropped_intermediate: stats.droppedIntermediate,
+    });
+  }
+
+  private startHeartbeat(): void {
+    this.cancelHeartbeat();
+    const tick = () => {
+      if (!this.alive()) return;
+      this.sendHeartbeat();
+      this.heartbeatTimer = this.deps.setTimeout(tick, this.heartbeatMs);
+    };
+    this.heartbeatTimer = this.deps.setTimeout(tick, this.heartbeatMs);
+  }
+
+  private cancelHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      this.heartbeatTimer.cancel();
+      this.heartbeatTimer = null;
+    }
+    if (this.staleTimer) {
+      this.staleTimer.cancel();
+      this.staleTimer = null;
+    }
+  }
+
+  private armStaleTimer(): void {
+    if (this.staleTimer) this.staleTimer.cancel();
+    this.staleTimer = this.deps.setTimeout(() => {
+      if (!this.alive()) return;
+      this.deps.setLastError("stale connection: no server frames within timeout");
+      this.destroySocket();
+      this.scheduleReconnect();
+    }, this.heartbeatMs * 2.5 + 1000);
+  }
+
+  private onClose(ev: any): void {
+    if (!this.alive()) return;
+    const code = typeof ev === "object" && ev !== null ? Number((ev as any).code) || 1006 : 1006;
+    this.helloOk = null;
+    if (code === 4401 || code === 4403) {
+      this.deps.setLastError(`server rejected credentials (close ${code})`);
+      this.deps.onAuthFailure(code);
+      this.deps.onState("error");
+      this.closed = true;
+      this.cancelTimers();
+      return;
+    }
+    if (code === 4409) {
+      this.deps.setLastError("connection replaced by newer runtime connection");
+      // still reconnect: the newer connection is us after a reload; the server
+      // bumps epochs, and our hello will simply take over again.
+    }
+    this.scheduleReconnect();
+  }
+
+  private updateSyncState(): void {
+    if (!this.alive() || !this.helloOk) return;
+    const stats = this.deps.outboxStats();
+    const pending = this.bufferedCanonicals() + stats.events;
+    this.deps.onState(pending > 0 ? "syncing" : "synced");
+  }
+
+  private bufferedCanonicals(): number {
+    let n = 0;
+    for (const r of this.deps.sendBuffer) if (r.ev.class === "canonical") n++;
+    return n;
+  }
+
+  pendingCanonicalCount(): number {
+    return this.bufferedCanonicals();
+  }
+
+  lastAckedSeq(): number {
+    return this.lastSeq;
+  }
+
+  /** Send a raw object frame; false when the socket is not open. */
+  sendRawFrame(frame: unknown): boolean {
+    if (!this.ws) return false;
+    try {
+      this.ws.send(encodeFrame(frame));
+      this.deps.onSend?.(frame);
+      return true;
+    } catch (e) {
+      this.deps.setLastError(`send failed: ${(e as Error).message}`);
+      return false;
+    }
+  }
+
+  private rawSend(frame: unknown): void {
+    if (!this.ws) return;
+    try {
+      this.ws.send(encodeFrame(frame));
+      this.deps.onSend?.(frame);
+    } catch (e) {
+      this.deps.setLastError(`send failed: ${(e as Error).message}`);
+    }
+  }
+
+  private rawSendRaw(text: string): void {
+    const ws = this.ws;
+    if (!ws) return;
+    try {
+      ws.send(text);
+    } catch (e) {
+      this.deps.setLastError(`send failed: ${(e as Error).message}`);
+    }
+  }
+}
