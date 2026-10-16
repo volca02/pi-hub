@@ -117,6 +117,14 @@ export class Lifecycle {
     this.pi = pi;
     this.currentCtx = ctx;
     this.captureContext(ctx);
+    // Bind the session manager right here: snapshot building depends on it,
+    // and we must not rely on the event-handler layer calling
+    // bindSessionManager as a separate step after this method.
+    try {
+      this.bindSessionManager(ctx.sessionManager, ctx.model?.id, ctx.thinkingLevel);
+    } catch {
+      /* context shape guard: snapshots stay unavailable, everything else works */
+    }
     this.refreshConfig();
     // Start asynchronously - never block the handler on the network.
     queueMicrotask(() => {
@@ -365,7 +373,10 @@ export class Lifecycle {
   private async buildSnapshot(reason: "gap" | "cold" | "resync", maxBytes: number): Promise<unknown | null> {
     void reason;
     const sm = this.sessionManagerRef;
-    if (!sm) return null;
+    if (!sm) {
+      this.setLastError("snapshot requested but no session manager bound");
+      return null;
+    }
     const budget = Math.max(1024, Math.floor(maxBytes));
     try {
       const snap = buildSnapshot(sm, this.model, this.thinkingLevel, budget);
