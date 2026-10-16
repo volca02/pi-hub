@@ -1546,13 +1546,16 @@ async fn h_install_sh(State(st): State<AppState>) -> Response {
 
 fn serve_embedded(path: &str) -> Option<Response> {
     // rust-embed bakes web/dist in at compile time, so index.html always exists.
-    let file = Embedded::get(path).or_else(|| Embedded::get("index.html"))?;
-    let mime = mime_guess(path);
+    let (asset, served) = match Embedded::get(path) {
+        Some(f) => (f, path),
+        None => (Embedded::get("index.html")?, "index.html"),
+    };
+    let mime = mime_guess(served);
     Some(
         Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, mime)
-            .body(Body::from(file.data.into_owned()))
+            .body(Body::from(asset.data.into_owned()))
             .unwrap(),
     )
 }
@@ -1609,4 +1612,54 @@ fn html(bytes: Vec<u8>) -> Response {
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .body(Body::from(bytes))
         .unwrap()
+}
+
+#[cfg(test)]
+mod spa_fallback_tests {
+    use super::*;
+    use axum::http::{Method, Request};
+    use tower::ServiceExt; // for oneshot
+
+    async fn call(method: Method, uri: &str) -> Response {
+        Router::new()
+            .fallback(spa)
+            .oneshot(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    // A double-prefixed client path used to return index.html with status 200,
+    // which the web client read as a successful login. It must 404 instead.
+    #[tokio::test]
+    async fn unknown_api_path_is_json_404_not_spa_html() {
+        let res = call(
+            Method::POST,
+            "http://x/api/v1/api/v1/login",
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap_or("").starts_with("application/json"))
+            .unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn post_to_non_api_path_is_404() {
+        let res = call(Method::POST, "http://x/index.html").await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_unknown_non_api_path_serves_spa() {
+        let res = call(Method::GET, "http://x/some/spa/route").await;
+        // index.html fallback (200 html) when web assets are embedded.
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .map(|v| v.to_str().unwrap_or("").starts_with("text/html"))
+            .unwrap_or(false));
+    }
 }
