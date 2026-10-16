@@ -128,7 +128,47 @@ const TITLES: Record<string, (a: Record<string, unknown>) => string> = {
 /* one-arg picks for tools not in the table (covers MCP tool names, future tools) */
 const PRIMARY_KEYS = ["query", "description", "pattern", "command", "path", "url", "claim", "symbol_id", "key", "name", "file_path", "agent_id", "session_id", "server"];
 
-export function presentTool(name: string, args: string, output: string): ToolPresentation {
+/* pi tool results arrive as content-block JSON ({content:[{type:"text",...}]}
+ * or a bare block array). Strip the envelope so expanded tools show real
+ * command output; anything that is not an envelope is passed through as-is. */
+export function unwrapToolOutput(s: string): string {
+  const t = (s ?? "").trim();
+  if (!t.startsWith("{") && !t.startsWith("[")) return s;
+  let o: unknown;
+  try {
+    o = JSON.parse(t);
+  } catch {
+    return s;
+  }
+  const blocksText = (v: unknown): string | null => {
+    if (!Array.isArray(v)) return null;
+    const parts = (v as Record<string, unknown>[])
+      .filter((b) => b && typeof b === "object" && typeof b.text === "string")
+      .map((b) => b.text as string);
+    return parts.length ? parts.join("\n") : null;
+  };
+  if (Array.isArray(o)) {
+    const x = blocksText(o);
+    if (x !== null) return x;
+    return s;
+  }
+  if (o && typeof o === "object") {
+    const rec = o as Record<string, unknown>;
+    const x = blocksText(rec.content);
+    if (x !== null) return x;
+    if (typeof rec.text === "string") return rec.text;
+    for (const k of ["output", "result"]) {
+      const v = rec[k];
+      if (typeof v === "string") return unwrapToolOutput(v);
+      const y = blocksText(v);
+      if (y !== null) return y;
+    }
+  }
+  return s;
+}
+
+export function presentTool(name: string, args: string, outputRaw: string): ToolPresentation {
+  const output = unwrapToolOutput(outputRaw);
   const a = parseArgs(args);
   const textFallback: ToolPresentation = {
     title: name || "tool",

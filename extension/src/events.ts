@@ -394,7 +394,12 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       lastToolUpdateNorm.delete(String(event.toolCallId ?? ""));
       let output = "";
       try {
-        output = typeof event.result === "string" ? event.result : JSON.stringify(event.result ?? "");
+        const r = event.result as { content?: unknown } | string | undefined;
+        if (typeof r === "string") output = r;
+        else if (r && typeof r === "object" && r.content !== undefined) {
+          // pi results are content blocks: ship the text, not the envelope
+          output = textOf(r.content) || JSON.stringify(r);
+        } else output = JSON.stringify(r ?? "");
       } catch {
         output = "";
       }

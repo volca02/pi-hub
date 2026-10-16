@@ -19,12 +19,12 @@ function CodeBlock({ code, lang }: { code: string; lang?: string }) {
     return (
       <DiffView
         text={code}
-        className="my-1.5 max-h-[26rem] rounded border border-zinc-200 p-2 dark:border-zinc-800"
+        className="my-1.5 rounded border border-zinc-200 p-2 dark:border-zinc-800"
       />
     );
   }
   return (
-    <pre className="my-1.5 max-h-[26rem] overflow-auto rounded border border-zinc-200 bg-zinc-100 p-2 text-[12px] leading-snug dark:border-zinc-800 dark:bg-zinc-950/80">
+    <pre className="my-1.5 rounded border border-zinc-200 bg-zinc-100 p-2 text-[12px] leading-snug dark:border-zinc-800 dark:bg-zinc-950/80">
       {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}
       {lang ? <span className="meta float-right">{lang}</span> : null}
     </pre>

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { Installation, Runtime, SessionSummary } from "../types";
-import { Badge, Button, Dot, Input, cx } from "./ui";
+import { Badge, Button, Dot, Input, SessionStateGlyph, cx } from "./ui";
 import { api, errMsg } from "../lib/api";
 import { relTime, sessionLabel } from "../lib/util";
 
@@ -10,10 +10,11 @@ const RECENT_MS = 30 * 60_000;
 const recentlySeen = (iso?: string | null) => !!iso && Date.now() - Date.parse(iso) < RECENT_MS;
 
 function StateChip({ session }: { session: SessionSummary }) {
-  if (session.state === "active") return <Badge tone="green">active</Badge>;
-  if (session.state === "inactive") return <Badge tone="zinc">inactive</Badge>;
-  if (session.state === "offline") return <Badge tone="amber">offline</Badge>;
-  return <Badge>{session.state}</Badge>;
+  // three honest states, no text: working / connected-idle / disconnected.
+  // (a session whose runtime is gone is offline even if marked active)
+  return (
+    <SessionStateGlyph busy={session.busy === true} online={session.state === "active"} />
+  );
 }
 
 const ICON_BTN =

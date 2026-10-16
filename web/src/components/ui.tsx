@@ -373,6 +373,23 @@ const ICON_PATHS: Record<string, ReactNode> = {
       <path d="M7 2v4.17a2 2 0 0 0 .59 1.41L12 12l4.41-4.41A2 2 0 0 0 17 6.17V2" />
     </>
   ),
+  /* three-quarter arc: spin it for active/working */
+  spinner: <path d="M21 12a9 9 0 1 1-9-9" />,
+  /* crescent: connected, nothing running (solid: stroked reads as a "C") */
+  idle: (
+    <path
+      d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"
+      fill="currentColor"
+      stroke="none"
+    />
+  ),
+  /* slashed circle: disconnected */
+  offline: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m5.6 5.6 12.8 12.8" />
+    </>
+  ),
 };
 
 export type IconKind = keyof typeof ICON_PATHS;
@@ -393,5 +410,18 @@ export function Icon({ kind, className, title }: { kind: string; className?: str
       {title ? <title>{title}</title> : null}
       {ICON_PATHS[kind]}
     </svg>
+  );
+}
+
+/* session liveness without words: spinner = working, crescent = connected and
+ * idle, slashed circle = disconnected. the words live in the tooltip */
+export function SessionStateGlyph({ busy, online }: { busy: boolean; online: boolean }) {
+  const label = busy ? "active" : online ? "idle" : "offline";
+  return busy ? (
+    <Icon kind="spinner" title={label} className="size-3.5 animate-spin text-emerald-500" />
+  ) : online ? (
+    <Icon kind="idle" title={label} className="size-3.5 text-sky-400" />
+  ) : (
+    <Icon kind="offline" title={label} className="size-3.5 text-zinc-400 dark:text-zinc-600" />
   );
 }

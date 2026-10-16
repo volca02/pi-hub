@@ -4,7 +4,7 @@ import { buildTranscript, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
 import type { Command, EventRow, SessionSummary } from "../types";
-import { Badge, Button, Collapsible, CopyButton, Icon, Spinner, cx } from "./ui";
+import { Badge, Button, Collapsible, CopyButton, Icon, SessionStateGlyph, Spinner, cx } from "./ui";
 import { fmtTime, relTime, sessionLabel } from "../lib/util";
 import { highlight, looksLikeDiff } from "../lib/hl";
 import { presentAgentProgress, presentTool, type ToolPresentation } from "../lib/toolformat";
@@ -168,9 +168,7 @@ export default function Conversation({
         <h1 className="max-w-[45%] shrink-0 truncate text-[13px] font-semibold leading-none" title={sessionLabel(session)}>
           {sessionLabel(session)}
         </h1>
-        <Badge className="shrink-0" tone={session.state === "active" ? "green" : session.state === "offline" ? "amber" : "zinc"}>
-          {session.state}
-        </Badge>
+        <SessionStateGlyph busy={session.busy === true} online={session.state === "active"} />
         <div
           className="mono min-w-0 flex-1 truncate text-[10px] leading-none text-zinc-500 dark:text-zinc-400"
           title={`${session.machine_name || "—"} · ${session.cwd || "—"} · model ${session.model || "—"}${session.thinking_level ? ` · think ${session.thinking_level}` : ""} · last event ${relTime(session.last_event_at)}`}
@@ -423,7 +421,7 @@ function MessageItem({ item }: { item: TranscriptItem }) {
           }
         >
           {thinking.map((b, i) => (
-            <pre key={i} className="mono max-h-80 overflow-auto whitespace-pre-wrap text-[12px] text-zinc-500 dark:text-zinc-400">
+            <pre key={i} className="mono whitespace-pre-wrap text-[12px] text-zinc-500 dark:text-zinc-400">
               {b.text}
             </pre>
           ))}
@@ -504,16 +502,11 @@ function ToolItem({ item }: { item: TranscriptItem }) {
           </pre>
         ) : null}
         {pres.bodyKind === "diff" ? (
-          <DiffView
-            text={pres.body}
-            className="mt-1 max-h-[26rem] rounded bg-black/5 p-1.5 dark:bg-black/30"
-          />
+          <DiffView text={pres.body} className="mt-1 rounded bg-black/5 p-1.5 dark:bg-black/30" />
         ) : pres.body ? (
-          <ToolPre
-            text={pres.body}
-            lang={pres.bodyKind === "code" ? pres.lang : undefined}
-            max={pres.bodyKind === "code" ? "max-h-[26rem]" : "max-h-72"}
-          />
+          /* expanded bodies grow to content: the page scrolls, nested scroll
+             areas inside a bubble are a UX dead end on touch */
+          <ToolPre text={pres.body} lang={pres.bodyKind === "code" ? pres.lang : undefined} max="" />
         ) : null}
       </Collapsible>
     </div>

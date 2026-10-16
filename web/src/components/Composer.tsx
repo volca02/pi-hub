@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
 import { readDraft, writeDraft } from "../lib/util";
 import type { Command, SessionSummary } from "../types";
-import { Badge, Button, Spinner, Textarea } from "./ui";
+import { Button, SessionStateGlyph, Spinner, Textarea } from "./ui";
 
 /** per-session draft prompts, kept for the lifetime of the page */
 const drafts = new Map<string, string>();
@@ -137,10 +137,7 @@ export default function Composer({
       </div>
 
       <div className="mt-1 flex flex-wrap items-center gap-1.5">
-        <Badge tone={isActive ? "green" : session.state === "offline" ? "amber" : "zinc"}>
-          {session.state}
-        </Badge>
-        {session.busy ? <Badge tone="amber">generating</Badge> : null}
+        <SessionStateGlyph busy={!!session.busy} online={isActive} />
       </div>
     </div>
   );
