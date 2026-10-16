@@ -114,6 +114,7 @@ export class ConnectionWorker {
   private snapshotBudgetFactor = SNAPSHOT_BUDGET_FACTOR;
   private oversizeSnapshots = 0;
   private stalledTimer: TickHandle | null = null;
+  private batchTimer: TickHandle | null = null;
 
   private deps: ConnectionDeps;
 
@@ -161,6 +162,20 @@ export class ConnectionWorker {
     });
   }
 
+  /**
+   * Delayed pump for transient (delta/tool.update) events. Batching is what
+   * makes the outbox coalescer actually merge: without it, every streamed
+   * token is drained and sent as its own frame and its own server row.
+   * Canonical events still use kick() and flush the batch early with them.
+   */
+  kickSoon(ms: number): void {
+    if (this.closed || this.batchTimer) return;
+    this.batchTimer = this.deps.setTimeout(() => {
+      this.batchTimer = null;
+      if (this.alive() && this.helloOk) this.pump();
+    }, Math.max(0, ms));
+  }
+
   // -------------------------------------------------------------------------
   // internals
   // -------------------------------------------------------------------------
@@ -170,7 +185,7 @@ export class ConnectionWorker {
   }
 
   private cancelTimers(): void {
-    for (const t of [this.helloTimer, this.heartbeatTimer, this.staleTimer, this.reconnectTimer, this.stalledTimer]) {
+    for (const t of [this.helloTimer, this.heartbeatTimer, this.staleTimer, this.reconnectTimer, this.stalledTimer, this.batchTimer]) {
       if (t) t.cancel();
     }
     this.helloTimer = null;
@@ -178,6 +193,7 @@ export class ConnectionWorker {
     this.staleTimer = null;
     this.reconnectTimer = null;
     this.stalledTimer = null;
+    this.batchTimer = null;
   }
 
   private backoffMs(): number {
@@ -388,22 +404,26 @@ export class ConnectionWorker {
     const session = this.deps.getActiveSession() ?? undefined;
     const buf = this.deps.sendBuffer;
     let sentAny = false;
-    while (buf.length > 0) {
-      const rec = buf[0];
-      // Drop presence records that were superseded while buffered (latest-wins).
+    let idx = 0;
+    while (idx < buf.length) {
+      const rec = buf[idx];
+      // Drop presence records that were superseded later in the buffer (latest-wins).
       if (rec.ev.class === "presence") {
-        const newer = buf.slice(1).some((r) => r.ev.kind === rec.ev.kind);
+        const newer = buf.slice(idx + 1).some((r) => r.ev.kind === rec.ev.kind);
         if (newer) {
-          buf.shift();
+          buf.splice(idx, 1);
           continue;
         }
       }
       const isSnapshot = rec.ev.kind === "history.snapshot";
-      // One canonical in flight: stop until its ack arrives. Transients behind
-      // it still go out below when they reach the head. history.snapshot is
-      // exempt: it is the repair path for a held cursor and must be allowed to
-      // pass a stalled canonical (the server acks it out-of-band).
-      if (rec.ev.class === "canonical" && this.awaitingAck && !isSnapshot) break;
+      // One canonical in flight: canonicals queue behind it. Transients do
+      // NOT - streaming deltas must not wait an ack-RTT behind a durable
+      // event, and their arrival order is not semantically load-bearing
+      // (the hub merges them by message_id).
+      if (rec.ev.class === "canonical" && this.awaitingAck && !isSnapshot) {
+        idx++;
+        continue;
+      }
       // Tentative sequence: this.seq advances only when the frame actually
       // goes out. Dropped records must never burn sequence numbers - holes in
       // the stream would hold the server's ack cursor forever.
@@ -411,7 +431,7 @@ export class ConnectionWorker {
       const frame = buildEventFrame(this.deps.runtimeId, seq, rec.ev, session);
       const text = encodeFrame(frame);
       if (text.length > this.maxFrameBytes) {
-        buf.shift(); // never re-send the identical oversized frame
+        buf.splice(idx, 1); // never re-send the identical oversized frame
         if (classOf(rec.ev.kind) === "canonical") {
           if (isSnapshot) {
             this.onOversizeSnapshot();
@@ -430,20 +450,16 @@ export class ConnectionWorker {
       sentAny = true;
       if (rec.ev.class !== "canonical") {
         // transient events need no replay: drop from buffer once written
-        buf.shift();
+        buf.splice(idx, 1);
         continue;
       }
       if (isSnapshot) {
         this.oversizeSnapshots = 0;
-        if (this.awaitingAck) continue; // passed ahead of a stalled canonical
-        this.awaitingAck = true;
-        break;
       }
       // Wait for the ack of the oldest un-acked canonical before sending
-      // more canonicals. This bounds the buffer and keeps a clean replay
-      // cursor at the cost of one ack-RTT per durable event.
+      // more canonicals, then keep scanning past it for transients.
       this.awaitingAck = true;
-      break;
+      idx++;
     }
     if (sentAny) this.updateSyncState();
     void this.maybeSendSnapshot("resync");

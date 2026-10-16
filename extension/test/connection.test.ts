@@ -150,6 +150,11 @@ function canon(messageId: string): OutboxRecord {
   return { ev, bytes: 50 };
 }
 
+function transient(messageId: string, text: string): OutboxRecord {
+  const ev: OutboxEvent = { kind: "message.delta", class: "intermediate", payload: { message_id: messageId, block: "text", text } };
+  return { ev, bytes: 30 };
+}
+
 function snapshotRecord(payload: unknown): OutboxRecord {
   const ev: OutboxEvent = { kind: "history.snapshot", class: "canonical", payload: payload as Record<string, unknown> };
   return { ev, bytes: 0 };
@@ -358,6 +363,33 @@ test("snapshot passes ahead of a stalled canonical and its ack clears the stall"
   // server applies it and acks at seq 2: both records retire
   h.socket().fireMessage({ v: 1, type: "event.ack", runtime_id: "rt_test", seq: 2 });
   expect(buffer.length).toBe(0);
+});
+
+test("transients flow past an un-acked canonical; canonicals keep FIFO", () => {
+  const buffer = [canon("c1"), transient("m1", "aa"), transient("m1", "bb"), canon("c2")];
+  const h = harness({ buffer });
+  handshake(h);
+  const evs = h.sent().filter((f) => f.type === "event");
+  // c1 (seq 1) then both deltas go ahead; c2 waits for the ack
+  expect(evs.map((f) => f.seq)).toEqual([1, 2, 3]);
+  expect((evs[2]!.event as { kind: string }).kind).toBe("message.delta");
+  expect(buffer.length).toBe(2); // both canonicals still pending
+  h.socket().fireMessage({ v: 1, type: "event.ack", runtime_id: "rt_test", seq: 3 });
+  const evs2 = h.sent().filter((f) => f.type === "event");
+  expect(evs2.length).toBe(4);
+  expect((evs2[3]!.event as { kind: string }).kind).toBe("message.end");
+  expect(evs2[3]!.seq).toBe(4);
+});
+
+test("kickSoon batches transient flushes to one pump per window", () => {
+  const h = harness();
+  handshake(h);
+  h.buffer.push(transient("m1", "x"));
+  h.worker.kickSoon(150);
+  h.worker.kickSoon(150);
+  expect(h.sent().filter((f) => f.type === "event").length).toBe(0); // nothing sent yet
+  h.clock.advance(150);
+  expect(h.sent().filter((f) => f.type === "event").length).toBe(1); // one batch flush
 });
 
 test("obsolete generation makes callbacks no-ops", () => {

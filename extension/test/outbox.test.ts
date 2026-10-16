@@ -6,7 +6,7 @@ function big(n: number): string {
 }
 
 describe("outbox coalescing", () => {
-  test("message.delta coalesces per (message_id, block) with \\n joins", () => {
+  test("message.delta coalesces per (message_id, block) with raw concat", () => {
     const o = new Outbox();
     o.tryEnqueue("message.delta", { message_id: "m1", block: "text", text: "a" });
     o.tryEnqueue("message.delta", { message_id: "m1", block: "thinking", text: "t" });
@@ -17,7 +17,7 @@ describe("outbox coalescing", () => {
     const m1text = snap.events.find(
       (e) => e.kind === "message.delta" && (e.payload as { message_id: string }).message_id === "m1" && (e.payload as { block: string }).block === "text",
     );
-    expect((m1text!.payload as { text: string }).text).toBe("a\nb");
+    expect((m1text!.payload as { text: string }).text).toBe("ab");
     expect(o.coalesced).toBe(1);
   });
 });

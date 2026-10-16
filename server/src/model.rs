@@ -383,7 +383,6 @@ pub enum FanMsg {
     Event {
         owner: Option<i64>,
         event: EventOut,
-        session: Option<SessionSummaryOut>,
     },
     Session {
         owner: Option<i64>,

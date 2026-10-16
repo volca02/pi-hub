@@ -100,6 +100,52 @@ export class MessageIndex {
   }
 }
 
+/**
+ * Stable ids for live messages.
+ *
+ * pi hands the SAME message object to message_start, every message_update and
+ * message_end of one message, so the id is keyed on object identity, with a
+ * per-role open-message fallback in case a runtime version swaps objects.
+ * The previous derivation (role + timestamp + hash of the leading 48 chars)
+ * changed while a message streamed (the "leading" text grows with every
+ * delta), so each delta got a fresh message_id and the web view split one
+ * message into a column of fragments. Ids are salted per process so ids from
+ * an earlier pi run in the same session can never alias.
+ */
+export class LiveMessageIds {
+  private byObj = new WeakMap<object, string>();
+  private openByRole = new Map<string, string>();
+  private counter = 0;
+  private readonly salt: string;
+
+  constructor(salt?: string) {
+    this.salt = salt || Math.random().toString(36).slice(2, 8);
+  }
+
+  begin(msg: unknown, role: string): string {
+    const id = `m${this.salt}_${++this.counter}`;
+    if (msg && typeof msg === "object") this.byObj.set(msg as object, id);
+    this.openByRole.set(role, id);
+    return id;
+  }
+
+  current(msg: unknown, role: string): string {
+    if (msg && typeof msg === "object") {
+      const id = this.byObj.get(msg as object);
+      if (id) return id;
+    }
+    const open = this.openByRole.get(role);
+    if (open) return open;
+    return this.begin(msg, role); // missed message_start: adopt mid-stream
+  }
+
+  end(msg: unknown, role: string): string {
+    const id = this.current(msg, role);
+    this.openByRole.delete(role);
+    return id;
+  }
+}
+
 export interface RegisteredHandlers {
   index: MessageIndex;
 }
@@ -107,6 +153,7 @@ export interface RegisteredHandlers {
 /** Register all pi.on handlers. Must be called from the extension factory. */
 export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): RegisteredHandlers {
   const index = new MessageIndex();
+  const liveIds = new LiveMessageIds();
 
   const safe =
     (name: string, fn: (event: any, ctx: ExtensionContextT) => void) =>
@@ -189,7 +236,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       if (role === "other") return;
       if (role === "toolResult") return; // tool.end covers tool results
       const msg = event.message as { timestamp?: number; content?: unknown };
-      const id = messageId(msg, ctx);
+      const id = liveIds.begin(msg, role);
       if (role === "assistant") index.noteAssistant(id, msg.content);
       lc.enqueue("message.start", { message_id: id, role });
     }),
@@ -209,7 +256,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       else if (ame.type === "thinking_delta") block = "thinking";
       if (!block) return;
       const msg = event.message as { timestamp?: number; content?: unknown };
-      const id = messageId(msg, ctx);
+      const id = liveIds.current(msg, roleOf(event.message));
       lc.enqueue("message.delta", { message_id: id, block, text: delta });
     }),
   );
@@ -227,7 +274,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       };
       if (role === "toolResult") return;
       if (role === "other") return;
-      const id = messageId(msg, ctx);
+      const id = liveIds.end(msg, role);
       if (role === "assistant") index.noteAssistant(id, msg.content);
       const payload: Record<string, unknown> = {
         message_id: id,
@@ -329,32 +376,6 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
   );
 
   return { index };
-}
-
-/**
- * Stable message id: pi messages have no id field in the payload we receive,
- * so we derive one from role+timestamp+content-hash of the leading text. This
- * is stable between message_start/update/end for the same message object and
- * matches the history snapshot derivation below.
- */
-function messageId(msg: { role?: string; timestamp?: number; content?: unknown } | undefined, _ctx: ExtensionContextT): string {
-  try {
-    const role = msg?.role ?? "unknown";
-    const ts = typeof msg?.timestamp === "number" ? msg.timestamp : 0;
-    const head = textOf(msg?.content).slice(0, 48);
-    return `${role}_${ts}_${simpleHash(head).toString(16)}`;
-  } catch {
-    return `msg_0`;
-  }
-}
-
-function simpleHash(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
 }
 
 /**

@@ -122,6 +122,25 @@ pub async fn set_session_active(
     Ok(ids)
 }
 
+/// Cached session id for (installation, native) — see `AppState::session_ids`.
+pub fn cached_session(st: &AppState, installation_id: &str, native_id: &str) -> Option<String> {
+    st.session_ids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(installation_id.to_string(), native_id.to_string()))
+        .cloned()
+}
+
+pub fn remember_session(st: &AppState, installation_id: &str, native_id: &str, session_id: &str) {
+    st.session_ids
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            (installation_id.to_string(), native_id.to_string()),
+            session_id.to_string(),
+        );
+}
+
 /// Ingest one `event` frame. Returns the ack cursor to send back.
 pub async fn ingest_event(
     st: &AppState,
@@ -145,9 +164,19 @@ pub async fn ingest_event(
         }
     };
 
-    // Resolve target session: explicit metadata, else the runtime's active session.
+    // Resolve target session: explicit metadata (cached id, refreshed by the
+    // hello upsert), else the runtime's active session.
     let session_id: Option<String> = if let Some(m) = frame.session.as_ref().filter(|m| m.native_id.is_some()) {
-        Some(upsert_session(pool, installation_id, owner_user_id, runtime_id, m, true).await?)
+        let native = m.native_id.clone().unwrap_or_default();
+        match cached_session(st, installation_id, &native) {
+            Some(sid) => Some(sid),
+            None => {
+                let sid =
+                    upsert_session(pool, installation_id, owner_user_id, runtime_id, m, true).await?;
+                remember_session(st, installation_id, &native, &sid);
+                Some(sid)
+            }
+        }
     } else if let Some((_, _, _)) = runtime_row(pool, runtime_id).await? {
         let native: Option<String> = sqlx::query_scalar(
             "SELECT native_id FROM sessions WHERE installation_id = ?1 AND active_runtime_id = ?2 LIMIT 1",
@@ -309,7 +338,12 @@ pub async fn ingest_event(
                 crate::dispatch::complete_by_tag(st, cmd_id).await;
             }
         }
-        broadcast_session(st, &session_id).await;
+        // Session-summary re-derivation is expensive (~6 queries). Transient
+        // deltas do not change it; the `session.event` frame alone updates the
+        // conversation view.
+        if matches!(class, EventClass::Canonical) || kind == "session.meta" {
+            broadcast_session(st, &session_id).await;
+        }
     }
     Ok(out.last_seq)
 }
@@ -358,7 +392,6 @@ async fn fanout_event(
     st.fanout.publish(FanMsg::Event {
         owner,
         event: ev,
-        session: crate::http::session_summary(st, session_id).await.ok(),
     });
 }
 

@@ -163,6 +163,9 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
             {
                 Ok(sid) => {
                     active_native = Some(native.clone());
+                    // Refresh the (installation, native) -> session cache: the
+                    // hello upsert is authoritative for this runtime.
+                    crate::events::remember_session(&st, &installation_id, &native, &sid);
                     crate::events::set_session_active(
                         &st.pool,
                         &installation_id,

@@ -114,7 +114,7 @@ export class Outbox {
     return true;
   }
 
-  /** Merge a message.delta into an already-queued delta for the same message/block. */
+  /** Merge a message.delta into an already-queued delta for the same message/block. Joined with no separator: streamed text deltas are raw text. */
   private tryCoalesce(ev: OutboxEvent): boolean {
     if (ev.kind !== "message.delta") return false;
     const p = ev.payload as { message_id?: string; block?: string; text?: string };
@@ -123,7 +123,7 @@ export class Outbox {
     if (!target) return false;
     const tp = target.ev.payload as { text?: string };
     const add = typeof p.text === "string" ? p.text : "";
-    const combined = `${tp.text ?? ""}\n${add}`;
+    const combined = `${tp.text ?? ""}${add}`;
     const newBytes = target.bytes + add.length + 1;
     if (newBytes > this.limits.maxBytes) return false;
     tp.text = combined;

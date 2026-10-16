@@ -11,6 +11,11 @@ use crate::model::FanMsg;
 
 type UserSet = Arc<std::sync::Mutex<std::collections::HashSet<i64>>>;
 
+/// (installation_id, native_id) -> session_id, populated on hello upsert and
+/// refreshed whenever a session id is (re)solved. Hot-path event ingest must
+/// not re-upsert/re-SELECT the session for every streamed delta.
+type SessionIds = Arc<std::sync::Mutex<std::collections::HashMap<(String, String), String>>>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Config,
@@ -20,6 +25,7 @@ pub struct AppState {
     /// Users whose installation list changed and who need an `installation.upsert`
     /// replay on their next browser connection (`-1` = every user).
     dirty: UserSet,
+    pub session_ids: SessionIds,
     pub queue_tx: Arc<tokio::sync::mpsc::UnboundedSender<String>>,
     queue_rx:
         Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>>,
@@ -44,6 +50,7 @@ impl AppState {
             agents: Arc::new(Registry::default()),
             fanout: Fanout::new(tx),
             dirty: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            session_ids: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             queue_tx: Arc::new(qtx),
             queue_rx: Arc::new(std::sync::Mutex::new(Some(qrx))),
             limits: Arc::new(crate::error::RateLimiter::new()),

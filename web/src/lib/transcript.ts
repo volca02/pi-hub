@@ -59,13 +59,13 @@ function newItem(ev: EventRow, kind: TranscriptItem["kind"]): TranscriptItem {
 function pushBlock(item: TranscriptItem, block: string, text: string): void {
   const blocks = (item.blocks ??= []);
   const want: Block["type"] = block === "thinking" ? "thinking" : "text";
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    if (blocks[i].type !== want) continue;
-    const b = blocks[i];
-    if (b.type === want) {
-      b.text += text;
-      return;
-    }
+  // Append only to the TAIL block of the wanted type: appending to the last
+  // same-type block anywhere would re-order text that streamed before an
+  // interleaved thinking block back in front of it.
+  const last = blocks[blocks.length - 1];
+  if (last && last.type === want) {
+    last.text += text;
+    return;
   }
   blocks.push({ type: want, text });
 }

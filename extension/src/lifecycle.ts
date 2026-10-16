@@ -397,7 +397,14 @@ export class Lifecycle {
       const ok = this.outbox.tryEnqueue(kind, payload);
       this.updatePending();
       if (this.outbox.resyncRequired && this.worker) this.worker.requestSnapshot("resync");
-      this.worker?.kick();
+      if (this.worker) {
+        // Streaming deltas/tool updates are flushed on a small batch window so
+        // the outbox coalescer can merge them: one frame + one server row per
+        // burst instead of per token. Canonical/presence still flush at once
+        // (and their kick carries any pending batch along).
+        if (BATCHED_TRANSIENT_KINDS.has(kind)) this.worker.kickSoon(TRANSIENT_BATCH_MS);
+        else this.worker.kick();
+      }
       return ok;
     } catch {
       return false; // a normalize/enqueue throw must never propagate into pi
@@ -522,6 +529,9 @@ export class Lifecycle {
     };
   }
 }
+
+const TRANSIENT_BATCH_MS = 150;
+const BATCHED_TRANSIENT_KINDS = new Set(["message.delta", "tool.update"]);
 
 /** command id of the remote prompt whose user message is about to be echoed */
 let pendingRemotePromptCmd: string | null = null;
