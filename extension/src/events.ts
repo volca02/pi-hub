@@ -209,6 +209,11 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     }),
   );
 
+  // Pi re-injects messages typed during compaction through followUp()/steer(),
+  // which fires `input` a second time for text we already reported. Short
+  // TTL dedupe by mode+text: chips are informational; the real message echo
+  // is the durable record.
+  const reportedInput = new Map<string, number>();
   pi.on(
     "input",
     safe("input", (event) => {
@@ -219,7 +224,18 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       const e = event as { text?: string; source?: string; streamingBehavior?: string };
       if (e.source !== "interactive") return;
       if (e.streamingBehavior !== "followUp" && e.streamingBehavior !== "steer") return;
-      lc.enqueue("user.queued", { text: (e.text ?? "").slice(0, 4000), mode: e.streamingBehavior });
+      const text = (e.text ?? "").slice(0, 4000);
+      const key = `${e.streamingBehavior}\u0000${text}`;
+      const now = Date.now();
+      const prev = reportedInput.get(key);
+      if (prev !== undefined && now - prev < 10_000) return;
+      reportedInput.set(key, now);
+      if (reportedInput.size > 64) {
+        for (const [k, t] of reportedInput) {
+          if (now - t > 60_000) reportedInput.delete(k);
+        }
+      }
+      lc.enqueue("user.queued", { text, mode: e.streamingBehavior });
     }),
   );
 

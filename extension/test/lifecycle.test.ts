@@ -150,6 +150,7 @@ test("queued follow-ups sync as user.queued; idle and hub input do not", () => {
   fire({ type: "input", text: "steer left", source: "interactive", streamingBehavior: "steer" });
   fire({ type: "input", text: "idle direct", source: "interactive" }); // delivered now: message events cover it
   fire({ type: "input", text: "from hub", source: "extension", streamingBehavior: "followUp" }); // hub echo
+  fire({ type: "input", text: "and then refactor", source: "interactive", streamingBehavior: "followUp" }); // compaction re-inject
 
   const queued = lc.outbox.snapshot().events.filter((e) => e.kind === "user.queued");
   expect(queued.map((e) => e.payload?.mode)).toEqual(["followUp", "steer"]);
