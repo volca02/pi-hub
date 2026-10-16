@@ -125,6 +125,24 @@ pub async fn set_session_active(
     Ok(ids)
 }
 
+/// Drop session registrations that never became real: a runtime that
+/// disconnects without ever syncing an event or carrying a command (aborted
+/// launch, instant exit, ghost from an interrupted resume) leaves an empty
+/// row that only clutters the sidebar. Sessions with any history are never
+/// touched, and this must run before `active_runtime_id` is cleared.
+pub async fn drop_empty_sessions(pool: &SqlitePool, runtime_id: &str) -> u64 {
+    sqlx::query(
+        "DELETE FROM sessions WHERE active_runtime_id = ?1 AND archived = 0
+           AND NOT EXISTS (SELECT 1 FROM session_events e WHERE e.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.session_id = sessions.id)",
+    )
+    .bind(runtime_id)
+    .execute(pool)
+    .await
+    .unwrap_or_default()
+    .rows_affected()
+}
+
 /// Cached session id for (installation, native) — see `AppState::session_ids`.
 pub fn cached_session(st: &AppState, installation_id: &str, native_id: &str) -> Option<String> {
     st.session_ids
@@ -892,6 +910,38 @@ mod snapshot_tests {
             .unwrap();
         ensure_runtime(&st.pool, "rt_a", "inst_a", 1, &[]).await.unwrap();
         st
+    }
+
+    #[tokio::test]
+    async fn empty_session_registration_dies_with_its_runtime() {
+        let st = state().await;
+        sqlx::query(
+            "INSERT INTO sessions (id, installation_id, owner_user_id, native_id, active_runtime_id)
+             VALUES ('ss_ghost', 'inst_a', 1, 'native-ghost', 'rt_a')",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (id, installation_id, owner_user_id, native_id, active_runtime_id)
+             VALUES ('ss_real', 'inst_a', 1, 'native-real', 'rt_a')",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_events (session_id, runtime_id, sequence, kind, class, payload, created_at)
+             VALUES ('ss_real', 'rt_a', 1, 'message.end', 'canonical', '{\"role\":\"user\",\"text\":\"hi\"}', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(drop_empty_sessions(&st.pool, "rt_a").await, 1);
+        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions ORDER BY id")
+            .fetch_all(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, vec!["ss_real".to_string()]);
     }
 
     fn ev(runtime: &str, seq: i64, event: Value) -> EventIn {

@@ -755,6 +755,12 @@ async fn finish(
             .execute(&st.pool)
             .await
             .ok();
+        // A runtime that never synced anything leaves an empty registration
+        // behind: remove the ghost while active_runtime_id still points at it.
+        let ghosts = crate::events::drop_empty_sessions(&st.pool, runtime_id).await;
+        if ghosts > 0 {
+            tracing::info!(runtime_id, ghosts, "removed empty session registrations");
+        }
         let sessions: Vec<(String, String)> = sqlx::query_as(
             "SELECT id, native_id FROM sessions WHERE active_runtime_id = ?1",
         )

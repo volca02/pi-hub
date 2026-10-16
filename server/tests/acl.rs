@@ -259,9 +259,20 @@ async fn queue_survives_disconnect_and_dispatches_to_matching_session() {
     let (_, t) = req(&base, "POST", "/api/v1/tokens", Some(json!({"label":"d"})), Some(&dave), None).await;
     let token = t["token"].as_str().unwrap().to_string();
 
-    // connect once so the session record exists, then drop the connection
+    // connect once so the session record exists with real content, then drop
+    // the connection (a runtime that dies with zero events leaves no session
+    // row at all - ghost sweep - so this flow needs actual history)
     let mut ws = agent_ws(&base, &token).await;
     hello_ok(&mut ws, "rt_d_1", "dave-native").await;
+    ws.send(Message::Text(json!({"v":1,"type":"event","runtime_id":"rt_d_1","seq":1,
+        "event":{"kind":"message.end","class":"canonical","message_id":"d1","role":"user","text":"earlier note"}}).to_string().into())).await.unwrap();
+    // wait for the ack so the row is durable before the disconnect sweep runs
+    for _ in 0..15 {
+        let Some(v) = next_json(&mut ws, Duration::from_secs(5)).await else { break };
+        if v["type"] == "event.ack" {
+            break;
+        }
+    }
     let _ = ws.close(None).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
 

@@ -316,6 +316,13 @@ pub async fn apply_push(
                 }
             }
         }
+        // Resume continuation: pi --resume forks a NEW session file that keeps
+        // the parent's entry ids. On first sync (reinit), find that parent —
+        // same installation and cwd, sharing at least one entry id — archive
+        // it and record the link. One live row per conversation, no data lost.
+        if inserted > 0 && reinit {
+            link_continuation(st, installation_id, session_id).await;
+        }
         crate::http::broadcast_session(st, session_id).await;
     }
     Ok(ApplyOutcome::Applied {
@@ -323,6 +330,96 @@ pub async fn apply_push(
         count: inserted,
         replaced,
     })
+}
+
+/// Adopt the predecessor of a freshly-registered chain session. pi --resume
+/// forks a new file whose entries keep the parent's ids, so any shared entry
+/// id between two same-cwd sessions proves continuation (normal forks do not
+/// share entries — new ids are random uuids). The parent is archived, never
+/// deleted; the child records `continued_from`.
+async fn link_continuation(st: &AppState, installation_id: &str, session_id: &str) {
+    let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id = ?1")
+        .bind(session_id)
+        .fetch_optional(&st.pool)
+        .await
+        .unwrap_or_default();
+    let Some(cwd) = cwd.filter(|c| !c.is_empty()) else {
+        return;
+    };
+    let parent: Option<String> = sqlx::query_scalar(
+        "SELECT s.id FROM sessions s
+          WHERE s.installation_id = ?1 AND s.id <> ?2 AND s.archived = 0 AND s.cwd = ?3
+            AND EXISTS (
+              SELECT 1 FROM session_events o
+               WHERE o.session_id = s.id
+                 AND json_extract(o.payload, '$.entry_id') IN (
+                   SELECT json_extract(payload, '$.entry_id') FROM session_events
+                    WHERE session_id = ?2 AND json_extract(payload, '$.entry_id') IS NOT NULL
+                 ))
+          ORDER BY s.updated_at DESC LIMIT 1",
+    )
+    .bind(installation_id)
+    .bind(session_id)
+    .bind(&cwd)
+    .fetch_optional(&st.pool)
+    .await
+    .unwrap_or_default();
+    let found = parent;
+    let parent = match found {
+        Some(p) => Some(p),
+        None => {
+            // The parent may predate chains (legacy rows carry no entry ids).
+            // Fallback: same cwd, same FIRST user prompt — a resume copies the
+            // head of the conversation verbatim. Rare false positives (two
+            // unrelated sessions opened with the identical first prompt)
+            // archive the older one, which is visible and undoable.
+            let first_text: Option<String> = sqlx::query_scalar(
+                "SELECT json_extract(payload, '$.text') FROM session_events
+                  WHERE session_id = ?1 AND kind = 'message.end'
+                    AND json_extract(payload, '$.role') = 'user'
+                  ORDER BY sequence LIMIT 1",
+            )
+            .bind(session_id)
+            .fetch_optional(&st.pool)
+            .await
+            .unwrap_or_default();
+            match first_text.filter(|t| t.trim().len() >= 8) {
+                Some(t) => {
+                    sqlx::query_scalar(
+                        "SELECT s.id FROM sessions s
+                          WHERE s.installation_id = ?1 AND s.id <> ?2 AND s.archived = 0 AND s.cwd = ?3
+                            AND EXISTS (
+                              SELECT 1 FROM session_events o
+                               WHERE o.session_id = s.id AND o.kind = 'message.end'
+                                 AND json_extract(o.payload, '$.role') = 'user'
+                                 AND json_extract(o.payload, '$.text') = ?4)
+                          ORDER BY s.updated_at DESC LIMIT 1",
+                    )
+                    .bind(installation_id)
+                    .bind(session_id)
+                    .bind(&cwd)
+                    .bind(t.trim())
+                    .fetch_optional(&st.pool)
+                    .await
+                    .unwrap_or_default()
+                }
+                None => None,
+            }
+        }
+    };
+    let Some(pid) = parent else { return };
+    let _ = sqlx::query("UPDATE sessions SET archived = 1, updated_at = ?2 WHERE id = ?1")
+        .bind(&pid)
+        .bind(crate::db::now_ts())
+        .execute(&st.pool)
+        .await;
+    let _ = sqlx::query("UPDATE sessions SET continued_from = ?2 WHERE id = ?1")
+        .bind(session_id)
+        .bind(&pid)
+        .execute(&st.pool)
+        .await;
+    tracing::info!(session_id, continued_from = %pid, "resumed session adopted its predecessor");
+    crate::http::broadcast_session(st, &pid).await;
 }
 
 /// Chain entries carry final content; the live payload vocabulary is kept so
@@ -644,5 +741,103 @@ mod chain_tests {
         .await
         .unwrap();
         assert_eq!(got, (Some(1), Some(200)));
+    }
+
+    #[tokio::test]
+    async fn resumed_session_adopts_predecessor_sharing_entry_ids() {
+        let t = setup("resume").await;
+        // a parent session ran first in the same cwd, leaving entry r1 behind
+        let pid = crate::events::upsert_session(
+            &t.st.pool,
+            &t.install,
+            1,
+            &t.runtime,
+            &SessionMetaIn {
+                native_id: Some("native-resume-parent".into()),
+                path: None,
+                name: None,
+                cwd: Some("/tmp".into()),
+                model: None,
+                thinking_level: None,
+                context_used: None,
+                context_max: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_events (session_id, runtime_id, sequence, kind, class, payload, created_at)
+             VALUES (?1, ?2, 1, 'message.end', 'canonical', '{\"entry_id\":\"r1\",\"chain\":true,\"role\":\"user\",\"text\":\"start\"}', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&pid)
+        .bind(&t.runtime)
+        .execute(&t.st.pool)
+        .await
+        .unwrap();
+        // the resumed child re-syncs from zero with the SAME entry ids
+        let p = t.push(None, vec![entry("r1", None, "start"), entry("r2", Some("r1"), "next")]);
+        match apply_push(&t.st, &t.install, &t.sid, &p).await.unwrap() {
+            ApplyOutcome::Applied { count, .. } => assert!(count >= 2),
+            other => panic!("{other:?}"),
+        }
+        let archived: i64 = sqlx::query_scalar("SELECT archived FROM sessions WHERE id = ?1")
+            .bind(&pid)
+            .fetch_one(&t.st.pool)
+            .await
+            .unwrap();
+        assert_eq!(archived, 1);
+        let continued: Option<String> =
+            sqlx::query_scalar("SELECT continued_from FROM sessions WHERE id = ?1")
+                .bind(&t.sid)
+                .fetch_one(&t.st.pool)
+                .await
+                .unwrap();
+        assert_eq!(continued.as_deref(), Some(pid.as_str()));
+    }
+
+    #[tokio::test]
+    async fn resumed_session_adopts_predecessor_by_first_prompt_text() {
+        let t = setup("resume2").await;
+        // parent with LEGACY rows: no entry_id anywhere, identical first prompt
+        let pid = crate::events::upsert_session(
+            &t.st.pool,
+            &t.install,
+            1,
+            &t.runtime,
+            &SessionMetaIn {
+                native_id: Some("native-resume2-parent".into()),
+                path: None,
+                name: None,
+                cwd: Some("/tmp".into()),
+                model: None,
+                thinking_level: None,
+                context_used: None,
+                context_max: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_events (session_id, runtime_id, sequence, kind, class, payload, created_at)
+             VALUES (?1, ?2, 1, 'message.end', 'canonical', '{\"role\":\"user\",\"text\":\"start of the road\"}', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&pid)
+        .bind(&t.runtime)
+        .execute(&t.st.pool)
+        .await
+        .unwrap();
+        let p = t.push(None, vec![entry("x1", None, "start of the road"), entry("x2", Some("x1"), "onward")]);
+        match apply_push(&t.st, &t.install, &t.sid, &p).await.unwrap() {
+            ApplyOutcome::Applied { count, .. } => assert!(count >= 2),
+            other => panic!("{other:?}"),
+        }
+        let archived: i64 = sqlx::query_scalar("SELECT archived FROM sessions WHERE id = ?1")
+            .bind(&pid)
+            .fetch_one(&t.st.pool)
+            .await
+            .unwrap();
+        assert_eq!(archived, 1);
     }
 }
