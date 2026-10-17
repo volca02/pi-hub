@@ -50,6 +50,8 @@ export interface LifecycleCounters {
 export interface LifecycleDeps {
   status: StatusStore;
   piVersion: string;
+  /** installed bundle digest, e.g. "bundle a1b2c3d4e5f6" */
+  extVersion?: string;
   /** Injectable WebSocket factory (tests inject a fake). */
   wsFactory?: WebSocketFactory;
   now?: () => number;
@@ -387,6 +389,7 @@ export class Lifecycle {
         if (s === "synced" && this.lastWorkerState !== "synced" && this.lastWorkerState !== "syncing") {
             this.repostQueue(); // fresh connection edge: hub may have missed stamps
           this.syncCommands();
+          this.onSynced?.();
         }
         this.lastWorkerState = s;
       },
@@ -652,6 +655,9 @@ export class Lifecycle {
   /** Set by registerEventHandlers: pulls pi.getCommands() and stamps it. */
   syncCommands: () => void = () => {};
 
+  /** Fresh-connection edge hook (index wires extension self-update here). */
+  onSynced?: () => void;
+
   setBusy(busy: boolean): void {
     if (this.busy === busy) return;
     this.busy = busy;
@@ -763,7 +769,7 @@ export class Lifecycle {
   doctorSnapshot(): Record<string, unknown> {
     const cfg = this.config;
     return {
-      extension_version: "0.1.0",
+      extension_version: this.deps.extVersion ?? "0.1.0",
       pi_version: this.deps.piVersion,
       runtime_id: this.runtimeId,
       gen: this.gen,

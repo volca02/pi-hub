@@ -1688,7 +1688,36 @@ async fn h_ext_manifest() -> Response {
         .map(|f| f.to_string())
         .collect();
     files.sort();
-    json_resp(StatusCode::OK, &json!({ "files": files }))
+    // The served bundle's content hash IS its version: no manual bumping, and
+    // the extension can digest its own files the same way to detect drift and
+    // self-update (docs/internal-contract.md, "Extension self-update").
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-ext-version", ext_bundle_version())
+        .body(Body::from(json!({ "files": files }).to_string()))
+        .unwrap()
+}
+
+/// sha256 over the sorted `name\0content` of every embedded .ts source,
+/// first 12 hex chars. Deterministic across builds for identical sources.
+pub(crate) fn ext_bundle_version() -> &'static str {
+    use sha2::{Digest as _, Sha256};
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut names: Vec<String> = ExtSrc::iter().filter(|f| f.ends_with(".ts")).map(String::from).collect();
+        names.sort_unstable();
+        let mut h = Sha256::new();
+        for n in &names {
+            if let Some(f) = ExtSrc::get(n.as_str()) {
+                h.update(n.as_bytes());
+                h.update([0u8]);
+                h.update(f.data.as_ref());
+            }
+        }
+        h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect()
+    })
 }
 
 // ---- SPA ----
@@ -1924,5 +1953,16 @@ mod event_window_tests {
         let q = EventsQuery { limit: Some(10), before: None };
         let (ev, _) = load_events(&st, &ss, &q).await.unwrap();
         assert_eq!(ev.iter().filter(|e| e.class == "canonical").count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod ext_version_tests {
+    #[tokio::test]
+    async fn ext_bundle_version_is_stable_hex() {
+        let v = super::ext_bundle_version();
+        assert_eq!(v.len(), 12);
+        assert!(v.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(super::ext_bundle_version(), v);
     }
 }
