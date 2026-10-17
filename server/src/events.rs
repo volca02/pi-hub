@@ -351,7 +351,7 @@ pub async fn ingest_event(
     // one row per (session, runtime) - that is agent.queue's key.
     let state_key: Option<Option<&str>> = match kind.as_str() {
         "tool.update" => tool_call_id.as_deref().map(Some),
-        "agent.queue" => Some(None),
+        "agent.queue" | "agent.commands" => Some(None),
         _ => None,
     };
     if let Some(key) = state_key {
@@ -892,7 +892,7 @@ pub async fn ingest_event_chain(
     // one row per (session, runtime) - that is agent.queue's key.
     let state_key: Option<Option<&str>> = match kind.as_str() {
         "tool.update" => tool_call_id.as_deref().map(Some),
-        "agent.queue" => Some(None),
+        "agent.queue" | "agent.commands" => Some(None),
         _ => None,
     };
     if let Some(key) = state_key {
@@ -1090,6 +1090,31 @@ mod snapshot_tests {
             .unwrap();
         assert_eq!(archived, 0, "agent activity must re-pop an erased session");
         assert_eq!(canonical_texts(&st).await, ["first".to_string(), "second".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn agent_commands_snapshots_coalesce_to_one_row() {
+        let st = state().await;
+        for (seq, cmds) in [
+            (30i64, r#"[{"name":"deploy","description":"ship it"}]"#),
+            (31, r#"[{"name":"deploy","description":"ship it"},{"name":"review","description":"pr flow"}]"#),
+        ] {
+            let event: Value = serde_json::from_str(&format!(
+                r#"{{"kind":"agent.commands","class":"intermediate","digest":"d{seq}","commands":{cmds}}}"#
+            ))
+            .unwrap();
+            ingest_event(&st, "inst_a", 1, "rt_a", &ev("rt_a", seq, event))
+                .await
+                .unwrap();
+        }
+        let (rows, last): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(payload) FROM session_events WHERE kind = 'agent.commands'",
+        )
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 1);
+        assert!(last.contains("review"), "latest registry applied: {last}");
     }
 
     #[tokio::test]

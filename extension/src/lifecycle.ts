@@ -90,6 +90,7 @@ export class Lifecycle {
    * queue_update on every change - add, consume, edit, clear - so any edit
    * anywhere changes the digest and the hub just applies the new snapshot. */
   private lastWorkerState = "";
+  private commandsDigest: string | null = null;
   private queueDigest: string | null = null;
   private queueSteering: string[] = [];
   private queueFollow: string[] = [];
@@ -199,6 +200,25 @@ export class Lifecycle {
     this.queueSteering = st;
     this.queueFollow = fu;
     this.enqueue("agent.queue", { digest, steering: st, follow_up: fu, api: 1 });
+  }
+
+  /**
+   * Stamp pi's accessible slash-command registry (pi.getCommands(): extension
+   * commands, prompt templates, skills - what `\name` can actually run).
+   * Deduped on a digest; reconnects force a re-stamp like the queue.
+   */
+  publishCommands(commands: Array<{ name: string; description?: string; source?: string }>): void {
+    const items = commands
+      .map((c) => ({
+        name: String(c.name),
+        ...(c.description ? { description: String(c.description).slice(0, 200) } : {}),
+        ...(c.source ? { source: String(c.source) } : {}),
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const digest = createHash("sha256").update(JSON.stringify(items)).digest("hex").slice(0, 16);
+    if (digest === this.commandsDigest) return;
+    this.commandsDigest = digest;
+    this.enqueue("agent.commands", { digest, commands: items, api: 1 });
   }
 
   /** After a reconnect the hub may have missed stamps: resend the snapshot. */
@@ -365,7 +385,8 @@ export class Lifecycle {
           this.publishPresence();
         }
         if (s === "synced" && this.lastWorkerState !== "synced" && this.lastWorkerState !== "syncing") {
-          this.repostQueue(); // fresh connection edge: hub may have missed stamps
+            this.repostQueue(); // fresh connection edge: hub may have missed stamps
+          this.syncCommands();
         }
         this.lastWorkerState = s;
       },
@@ -627,6 +648,9 @@ export class Lifecycle {
       return false; // a normalize/enqueue throw must never propagate into pi
     }
   }
+
+  /** Set by registerEventHandlers: pulls pi.getCommands() and stamps it. */
+  syncCommands: () => void = () => {};
 
   setBusy(busy: boolean): void {
     if (this.busy === busy) return;

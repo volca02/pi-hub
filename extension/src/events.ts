@@ -209,6 +209,20 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     }),
   );
 
+  // Accessible slash-command registry (extension commands, prompt templates,
+  // skills). pi.getCommands() is the authority; digest-deduped stamps keep it
+  // current across /reload and late registrations.
+  const syncCommands = () => {
+    try {
+      const list = (pi as unknown as { getCommands?: () => Array<{ name: string; description?: string; source?: string }> })
+        .getCommands?.();
+      if (Array.isArray(list)) lc.publishCommands(list);
+    } catch {
+      /* registry unavailable on this pi build: menu falls back to hub-native */
+    }
+  };
+  lc.syncCommands = syncCommands;
+
   // pi's queue is the authority on what is queued: it emits queue_update on
   // every add, consume, edit and clear (console-typed, hub-delivered, or
   // re-injected after compaction alike). The hub applies these snapshots
@@ -254,6 +268,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     safe("agent_settled", (_event, ctx) => {
       lc.captureContext(ctx);
       lc.setBusy(false);
+      lc.syncCommands();
       lc.reconcileChain("agent_settled");
     }),
   );

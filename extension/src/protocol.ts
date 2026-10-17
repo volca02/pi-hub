@@ -110,6 +110,7 @@ export type EventKind =
   | "history.gap"
   | "session.compact"
   | "agent.queue"
+  | "agent.commands"
   | "session.compacting";
 
 /** Class of each event kind, per the contract. */
@@ -125,6 +126,8 @@ export function classOf(kind: EventKind): EventClass {
       return "canonical";
     case "agent.queue":
       // authoritative queue snapshot (pi queue_update stamps): latest wins
+    case "agent.commands":
+      // accessible command registry (pi.getCommands stamps): latest wins
     case "session.compacting":
       // live in-progress marker; session.compact is its durable replacement
     case "message.start":

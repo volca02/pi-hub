@@ -1,20 +1,35 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
 import { readDraft, writeDraft } from "../lib/util";
-import type { Command, SessionSummary } from "../types";
-import { Button, SessionStateGlyph, Spinner, Textarea } from "./ui";
+import type { Command, SessionSummary, SlashCommand } from "../types";
+import { Button, SessionStateGlyph, Spinner, Textarea, cx } from "./ui";
 
 /** per-session draft prompts, kept for the lifetime of the page */
 const drafts = new Map<string, string>();
 
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"];
+
+/* hub-native menu entries: pi's getCommands() lists what a prompt CAN run
+ * (extension commands, prompt templates, skills); these two are hub command
+ * kinds instead, always available when the runtime advertises them */
+const HUB_COMMANDS: Array<SlashCommand & { capability: string; kind: "interrupt" | "compact" }> = [
+  { name: "stop", description: "interrupt what Pi is generating", source: "hub", capability: "interrupt", kind: "interrupt" },
+  { name: "compact", description: "compact the session context", source: "hub", capability: "compact", kind: "compact" },
+];
+
+const idem = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
 export default function Composer({
   session,
   capabilities,
+  piCommands,
   onSubmitted,
 }: {
   session: SessionSummary;
   /** capabilities advertised by the session installation's connected runtime */
   capabilities: string[];
+  /** pi's accessible command registry (agent.commands stamps) */
+  piCommands: SlashCommand[];
   onSubmitted: () => void;
 }) {
   const [text, setText] = useState(() => readDraft(session.id));
@@ -46,19 +61,17 @@ export default function Composer({
   const canPrompt = capabilities.includes("prompt");
   const isActive = session.state === "active";
 
-  const submit = useCallback(
-    async (kind: "prompt" | "interrupt", body?: string) => {
+  const post = useCallback(
+    async (kind: string, payload: Record<string, unknown>, clear = false) => {
       setSending(true);
       setError(null);
       try {
-        const idem = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-        await api.post<{ command: Command }>(
-          `/sessions/${encodeURIComponent(session.id)}/commands`,
-          kind === "prompt"
-            ? { kind, payload: { text: body ?? "" }, idempotency_key: idem }
-            : { kind, payload: {}, idempotency_key: idem },
-        );
-        if (kind === "prompt") {
+        await api.post<{ command: Command }>(`/sessions/${encodeURIComponent(session.id)}/commands`, {
+          kind,
+          payload,
+          idempotency_key: idem(),
+        });
+        if (clear) {
           setText("");
           drafts.delete(session.id);
           writeDraft(session.id, "");
@@ -71,6 +84,43 @@ export default function Composer({
       }
     },
     [session.id, onSubmitted],
+  );
+
+  const submit = useCallback(
+    (body: string) => void post("prompt", { text: body }, true),
+    [post],
+  );
+
+  /* ---- "/" command menu ---- */
+  const [menuSel, setMenuSel] = useState(0);
+  const [menuClosed, setMenuClosed] = useState(false);
+  const slashMatch = canPrompt ? /^\/([\w-]*)$/.exec(text) : null;
+  const slashQuery = !menuClosed && slashMatch ? slashMatch[1] : null;
+  const menu = useMemo(() => {
+    if (slashQuery === null) return [];
+    const hub = HUB_COMMANDS.filter((c) => capabilities.includes(c.capability));
+    const pi = piCommands.filter((c) => !HUB_COMMANDS.some((h) => h.name === c.name));
+    return [...hub, ...pi].filter((c) => c.name.startsWith(slashQuery));
+  }, [slashQuery, piCommands, capabilities]);
+  const menuOpen = slashQuery !== null && menu.length > 0;
+
+  /* every new query starts selection at the first hit */
+  useEffect(() => {
+    setMenuSel(0);
+    setMenuClosed(false);
+  }, [slashQuery, piCommands]);
+
+  const choose = useCallback(
+    (cmd: SlashCommand & { kind?: "interrupt" | "compact" }) => {
+      if (cmd.kind) {
+        void post(cmd.kind, {});
+        setText("");
+        return;
+      }
+      setText(`/${cmd.name} `);
+      areaRef.current?.focus();
+    },
+    [post],
   );
 
   /* "/" focuses the composer (handled globally via this event target check) */
@@ -88,6 +138,11 @@ export default function Composer({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const setThinking = useCallback(
+    (level: string) => void post("set_thinking", { level }),
+    [post],
+  );
+
   /* One send op: the server dispatches to the runtime now or keeps it queued
      (one in-flight per runtime) and delivers it when Pi is free. The queued
      prompts render in the transcript, not here. */
@@ -99,23 +154,81 @@ export default function Composer({
         </p>
       ) : null}
 
-      <div className="flex items-end gap-2">
+      <div className="relative flex items-end gap-2">
+        {menuOpen ? (
+          <ul
+            id="pihub-slash-menu"
+            role="listbox"
+            aria-label="slash commands"
+            className="absolute inset-x-0 bottom-full z-20 mb-1 max-h-60 overflow-auto rounded-lg border border-zinc-300 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+          >
+            {menu.map((c, i) => (
+              <li key={c.name} role="presentation">
+                <button
+                  role="option"
+                  aria-selected={i === menuSel}
+                  // preventDefault keeps the textarea from blurring pre-click
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => choose(c)}
+                  className={cx(
+                    "flex w-full items-baseline gap-2 px-2.5 py-1.5 text-left",
+                    i === menuSel ? "bg-indigo-500/10" : "hover:bg-zinc-100 dark:hover:bg-zinc-800",
+                  )}
+                >
+                  <span className="mono shrink-0 text-[12px] font-medium text-indigo-600 dark:text-indigo-300">
+                    /{c.name}
+                  </span>
+                  {c.description ? (
+                    <span className="min-w-0 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {c.description}
+                    </span>
+                  ) : null}
+                  {c.source && c.source !== "extension" ? (
+                    <span className="meta ml-auto shrink-0">{c.source}</span>
+                  ) : null}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
         <Textarea
           ref={areaRef}
           rows={2}
           className="min-w-0 flex-1"
+          role="combobox"
+          aria-expanded={menuOpen}
+          aria-controls="pihub-slash-menu"
           value={text}
           placeholder={
             canPrompt
-              ? "Message Pi…  Enter to send · Shift+Enter for newline"
+              ? "Message Pi…  / for commands · Enter to send"
               : "This runtime does not accept remote prompts"
           }
           disabled={!canPrompt}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
+            if (menuOpen) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                const d = e.key === "ArrowDown" ? 1 : -1;
+                setMenuSel((s) => (s + d + menu.length) % menu.length);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                choose(menu[Math.max(0, Math.min(menuSel, menu.length - 1))]);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setMenuClosed(true);
+                return;
+              }
+            }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              void submit("prompt", textRef.current);
+              submit(textRef.current);
             }
           }}
         />
@@ -130,14 +243,35 @@ export default function Composer({
                 : "Send to Pi"
               : "Runtime does not advertise the prompt capability"
           }
-          onClick={() => void submit("prompt", text)}
+          onClick={() => submit(text)}
         >
           {sending ? <Spinner /> : null} Send
         </Button>
       </div>
 
-      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+      <div className="mt-1 flex flex-wrap items-center gap-2">
         <SessionStateGlyph busy={!!session.busy} online={isActive} />
+        {capabilities.includes("set_thinking") ? (
+          <label className="meta inline-flex items-center gap-1" title="Pi's thinking level (applies immediately)">
+            thinking
+            <select
+              id="pihub-thinking"
+              className="mono rounded border border-zinc-300 bg-transparent px-1 py-0.5 text-[11px] text-zinc-600 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300"
+              value={session.thinking_level ?? ""}
+              disabled={sending}
+              onChange={(e) => setThinking(e.target.value)}
+            >
+              {session.thinking_level && !THINKING_LEVELS.includes(session.thinking_level) ? (
+                <option value={session.thinking_level}>{session.thinking_level}</option>
+              ) : null}
+              {THINKING_LEVELS.map((l) => (
+                <option key={l} value={l}>
+                  {l}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
       </div>
     </div>
   );

@@ -18,7 +18,7 @@ export interface TranscriptItem {
   seq: number;
   ts: string;
   /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
-  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "error";
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "agent.commands" | "error";
   /* message */
   messageId?: string;
   role?: string;
@@ -270,6 +270,14 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
         }
       }
       items.push({ ...newItem(ev, "session.compact"), payload: p });
+      break;
+    }
+    case "agent.commands": {
+      // pi's accessible command registry: latest stamp replaces the list
+      for (let i = items.length - 1; i >= 0; i--) {
+        if (items[i].kind === "agent.commands") items.splice(i, 1);
+      }
+      items.push({ ...newItem(ev, "agent.commands"), payload: p });
       break;
     }
     case "session.compacting": {

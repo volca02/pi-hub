@@ -172,3 +172,24 @@ test("pi's queue_update is the queue authority: digest stamps, null=empty, dedup
   expect(compacting.length).toBe(1);
   expect(compacting[0].payload?.reason).toBe("threshold");
 });
+
+test("accessible command registry stamps with digest dedupe", () => {
+  const status = new StatusStore(0);
+  const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0 });
+  const stamps = () => lc.outbox.snapshot().events.filter((e) => e.kind === "agent.commands");
+
+  lc.publishCommands([{ name: "deploy", description: "ship it", source: "prompt" }]);
+  expect(stamps().length).toBe(1);
+  expect(stamps()[0].payload?.commands).toEqual([{ name: "deploy", description: "ship it", source: "prompt" }]);
+
+  lc.publishCommands([{ name: "deploy", description: "ship it", source: "prompt" }]); // unchanged
+  expect(stamps().length).toBe(1);
+
+  lc.publishCommands([
+    { name: "review", description: "pr flow", source: "extension" },
+    { name: "deploy", description: "ship it", source: "prompt" },
+  ]);
+  expect(stamps().length).toBe(2);
+  // sorted by name: registry order is not significant
+  expect((stamps()[1].payload?.commands as { name: string }[]).map((c) => c.name)).toEqual(["deploy", "review"]);
+});

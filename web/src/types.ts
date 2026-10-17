@@ -180,3 +180,10 @@ export type ServerFrame =
   | { v: number; type: "pong" };
 
 export type FrameType = ServerFrame["type"];
+
+/** an accessible slash command as pi reports it (pi.getCommands) */
+export interface SlashCommand {
+  name: string;
+  description?: string;
+  source?: string;
+}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { EventRow } from "../types";
+import type { EventRow, SlashCommand } from "../types";
 import { hubSocket } from "../lib/ws";
 import { navigate } from "../lib/router";
 import { useHub } from "../lib/hub";
@@ -13,6 +13,7 @@ export default function Workspace({ route }: { route: string[] }) {
   const hub = useHub();
   const [drawer, setDrawer] = useState<"none" | "sidebar">("none");
   const [refreshKey, setRefreshKey] = useState(0);
+  const [piCommands, setPiCommands] = useState<SlashCommand[]>([]);
   const tailRef = useRef<((ev: EventRow) => void) | null>(null);
 
   /* desktop sidebar collapse (persisted); on phones the same control toggles
@@ -194,10 +195,12 @@ export default function Workspace({ route }: { route: string[] }) {
               onInterrupt={() => void sendInterrupt()}
               onArchive={() => void sendArchive()}
               onCommandsChanged={reload}
+              onPiCommands={setPiCommands}
             />
             <Composer
               session={session}
               capabilities={capabilities}
+              piCommands={piCommands}
               onSubmitted={() => {
                 reload();
                 void hub.refresh();

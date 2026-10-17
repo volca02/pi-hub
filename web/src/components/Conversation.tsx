@@ -3,7 +3,7 @@ import { api, errMsg } from "../lib/api";
 import { buildTranscript, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
-import type { Command, EventRow, SessionSummary } from "../types";
+import type { Command, EventRow, SessionSummary, SlashCommand } from "../types";
 import { Badge, Button, Collapsible, CopyButton, Icon, SessionStateGlyph, Spinner, cx } from "./ui";
 import { fmtTime, relTime, sessionLabel } from "../lib/util";
 import { highlight, looksLikeDiff } from "../lib/hl";
@@ -27,6 +27,7 @@ export default function Conversation({
   onInterrupt,
   onArchive,
   onCommandsChanged,
+  onPiCommands,
 }: {
   session: SessionSummary;
   refreshKey: number;
@@ -37,6 +38,8 @@ export default function Conversation({
   onInterrupt: () => void;
   onArchive: () => void;
   onCommandsChanged: () => void;
+  /** pi's accessible slash-command registry (agent.commands stamps) */
+  onPiCommands: (cmds: SlashCommand[]) => void;
 }) {
   const [loaded, setLoaded] = useState<Loaded>({ events: [], hasMore: false });
   const [live, setLive] = useState<EventRow[]>([]);
@@ -140,6 +143,14 @@ export default function Conversation({
      consumed user message) removes the echo exactly when the real bubble
      appears. Until then, hide echoes whose text already shows as a user
      bubble (legacy flows complete at turn end, not consumption). */
+  /* pi's accessible command registry, forwarded to the composer menu */
+  const piCommands = useMemo(() => {
+    const it = transcript.items.find((i) => i.kind === "agent.commands");
+    const c = it?.payload?.commands;
+    return Array.isArray(c) ? (c as SlashCommand[]) : [];
+  }, [transcript]);
+  useEffect(() => onPiCommands(piCommands), [piCommands, onPiCommands]);
+
   const normText = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 120);
   /* prefix keys: snapshot and chain text is capped (8 KB), so a long prompt's
      bubble may be truncated while the command payload holds the full text -
@@ -303,6 +314,8 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
       return <MessageItem item={item} />;
     case "tool":
       return <ToolItem item={item} />;
+    case "agent.commands":
+      return null; /* registry feeds the composer menu, never the transcript */
     case "history.gap":
       return (
         <div className="mono rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-400">

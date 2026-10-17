@@ -91,6 +91,22 @@ if (process.env.CLICK) {
     })()`),
   );
 }
+if (process.env.TYPE) {
+  console.log(
+    'type:',
+    await evalj(`(async () => {
+      let ta = null;
+      for (let i = 0; i < 30; i++) { ta = document.querySelector('textarea'); if (ta) break; await new Promise(r => setTimeout(r, 100)); }
+      if (!ta) return 'no-textarea';
+      ta.focus();
+      const set = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      set.call(ta, ${JSON.stringify(process.env.TYPE)});
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 500));
+      return 'typed';
+    })()`),
+  );
+}
 console.log('url now:', await evalj('location.href'));
 console.log('scroll/inner:', await evalj('JSON.stringify({sw: document.documentElement.scrollWidth, iw: window.innerWidth, sh: document.documentElement.scrollHeight, ih: window.innerHeight})'));
 const shot = await s('Page.captureScreenshot', { format: 'png' });
