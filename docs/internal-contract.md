@@ -220,6 +220,17 @@ Verified against installed pi 1.0.3 (`dist/core/extensions/types.d.ts`):
 - Config: `~/.pi/agent/pi-hub/config.json` `{endpoint, installation_id?}`; creds `credentials.json` 0600 `{token}`. Atomic write (tmp+rename), dir 0700.
 - Commands: `/hub-doctor [--probe] [--verbose] [--json]`, `/hub-setup`, plus `/hub-on`, `/hub-off`, `/hub-reconnect`. Setup uses `ctx.ui.input` (secret via `ctx.ui.editor` is visible → if `!ctx.hasUI` print instructions, never hang).
 
+**Extension self-update:** `GET /api/v1/ext/manifest` carries `x-ext-version`,
+sha256 over the sorted `name\0content` of every served `.ts` file (12 hex chars).
+The extension digests its installed files the same way; on each fresh connection
+an installed directory (a path containing an `extensions/` segment; developer
+checkouts are exempt) adopts the hub's bundle when the digests differ. The
+complete download must digest to the server version *before* any write; files
+land via per-file tmp+rename. Running code is never swapped mid-turn - updates
+apply on the next `/reload` or session start, and the user is notified.
+`/hub-update` runs the same flow manually and always reports. The runtime hello
+reports the installed bundle digest as `extension_version`.
+
 ## Server behavior summary
 
 - Argon2id password hashes (m=64MiB,t=3,p=1 defaults ok).
