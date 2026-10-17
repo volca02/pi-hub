@@ -177,7 +177,9 @@ export type ServerFrame =
   | { v: number; type: "session.upsert"; session: SessionSummary }
   | { v: number; type: "installation.upsert"; installation: Installation }
   | { v: number; type: "command.update"; command: Command }
-  | { v: number; type: "pong" };
+  | { v: number; type: "pong" }
+  /** local (never on the wire): socket re-opened, refetch what was missed */
+  | { v: number; type: "resync" };
 
 export type FrameType = ServerFrame["type"];
 

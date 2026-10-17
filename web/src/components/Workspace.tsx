@@ -55,6 +55,18 @@ export default function Workspace({ route }: { route: string[] }) {
     return () => window.removeEventListener("pi-hub:esc", onEsc);
   }, []);
 
+  /* socket re-opened after a drop (phone sleep, wifi↔lte): frames missed while
+     down never arrive over the wire - refetch the store and bump refreshKey so
+     the conversation re-pages its event window from the server */
+  useEffect(() => {
+    const sock = hubSocket();
+    return sock.on("resync", () => {
+      void hub.refresh();
+      setRefreshKey((k) => k + 1);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hub.refresh]);
+
   /* keep the selection valid */
   useEffect(() => {
     if (selectedId || hub.sessions.length === 0) return;
@@ -69,9 +81,14 @@ export default function Workspace({ route }: { route: string[] }) {
     if (selectedId) setDrawer("none");
   }, [selectedId]);
 
+  /* load the command list once per selection. Do NOT depend on `hub`: this
+     call mutates the store, `hub`'s identity changes, the effect re-fires -
+     a self-sustaining ~1000 req/s fetch loop (observed in the wild). The
+     callback identity is stable; live updates arrive over the socket. */
+  const loadCommands = hub.loadCommands;
   useEffect(() => {
-    if (selectedId) void hub.loadCommands(selectedId);
-  }, [selectedId, hub]);
+    if (selectedId) void loadCommands(selectedId);
+  }, [selectedId, loadCommands]);
 
   const registerTail = useCallback((fn: (ev: EventRow) => void) => {
     tailRef.current = fn;
