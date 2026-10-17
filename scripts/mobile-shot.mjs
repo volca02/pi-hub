@@ -1,6 +1,38 @@
 // mobile-shot.mjs — screenshot pi-hub web at phone width via headless chromium CDP.
 // usage: node scripts/mobile-shot.mjs [path] [out.png] [width] [height]
-// Requires chromium running: --headless=new --remote-debugging-port=9445
+// Spawns its own headless chromium and SIGKILLs it on exit — a killed node
+// process must never orphan the browser (an orphan once burned 2 cores for
+// hours after a probe timed out).
+import { mkdtempSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+
+const PORT = 9445;
+const CHROME = process.env.CHROME || 'chromium';
+let chrome = null;
+try {
+  await fetch(`http://127.0.0.1:${PORT}/json/version`); // already up: reuse
+} catch {
+  chrome = spawn(CHROME, [
+    '--headless=new', `--remote-debugging-port=${PORT}`, '--no-first-run', '--noerrdialogs',
+    `--user-data-dir=${mkdtempSync('/tmp/pihub-shot-prof')}`, 'about:blank',
+  ], { stdio: 'ignore' });
+  process.on('exit', () => {
+    try {
+      chrome?.kill('SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  });
+  for (let i = 0; i < 80; i++) {
+    try {
+      await fetch(`http://127.0.0.1:${PORT}/json/version`);
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+}
+
 const HUB = process.env.HUB || 'http://127.0.0.1:18080';
 const path = process.argv[2] || '/';
 const out = process.argv[3] || '/tmp/mobile.png';
