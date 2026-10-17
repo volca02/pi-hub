@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
 import { buildTranscript, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
@@ -52,13 +52,18 @@ export default function Conversation({
   const loadedRef = useRef(loaded);
   loadedRef.current = loaded;
 
-  const transcript: Transcript = (() => {
+  /* rebuilt only when the row set changes: a plain IIFE here re-derived the
+     whole transcript on every parent re-render (session list refreshes, tick
+     updates), which is what reflowed the entire conversation */
+  const rowKey = `${loaded.events.length}:${loaded.events[0]?.id ?? 0}:${live.length}:${live[live.length - 1]?.id ?? 0}`;
+  const transcript: Transcript = useMemo(() => {
     const all = loaded.events.concat(live);
     const seen = new Set<number>();
     const rows = all.filter((e) => (seen.has(e.id) ? false : (seen.add(e.id), true)));
     rows.sort((a, b) => a.id - b.id);
     return buildTranscript(rows);
-  })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rowKey]);
 
   /* initial page */
   useEffect(() => {
@@ -82,13 +87,32 @@ export default function Conversation({
     };
   }, [session.id, refreshKey]);
 
-  /* live events from the browser socket */
+  /* live events from the browser socket, batched: pi streams ~30 deltas/s and
+     every setState re-renders + re-pins the transcript. One flush per ~90ms
+     keeps the view current without a layout storm (blinking scrollbars, jank) */
   useEffect(() => {
+    let pending: EventRow[] = [];
+    let timer: number | null = null;
+    const flush = () => {
+      timer = null;
+      const batch = pending;
+      pending = [];
+      if (batch.length === 0) return;
+      setLive((prev) => {
+        const ids = new Set(prev.map((e) => e.id));
+        const fresh = batch.filter((e) => !ids.has(e.id));
+        return fresh.length ? prev.concat(fresh) : prev;
+      });
+    };
     registerTail((ev) => {
       if (ev.session_id !== session.id) return;
-      setLive((prev) => (prev.some((e) => e.id === ev.id) ? prev : [...prev, ev]));
+      pending.push(ev);
+      if (timer === null) timer = window.setTimeout(flush, 90);
     });
-    return () => registerTail(() => undefined);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      registerTail(() => undefined);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.id]);
 
@@ -230,7 +254,7 @@ export default function Conversation({
       <div
         ref={scrollRef}
         onScroll={onScroll}
-        className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 py-3"
+        className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain px-3 py-3"
       >
         {loading ? (
           <p className="meta flex items-center gap-2">
@@ -309,7 +333,8 @@ function QueuedEcho({ cmd, onCancel }: { cmd: Command; onCancel: () => void }) {
   );
 }
 
-function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
+const Item = memo(function Item({ item }: { item: TranscriptItem }) {
+  switch (item.kind) {
     case "message":
       return <MessageItem item={item} />;
     case "tool":
@@ -390,7 +415,7 @@ function Item({ item }: { item: TranscriptItem }) {  switch (item.kind) {
     default:
       return null;
   }
-}
+});
 
 function QueueChip({ label, text }: { label: string; text: string }) {
   return (
