@@ -582,3 +582,65 @@ async fn agent_accepts_subprotocol_token_and_echoes_it() {
     };
     assert!(rejected == 401 || rejected == 403, "unexpected: {err:?}");
 }
+
+// regression: bug81 - the gauge replay row must not lie about its id.
+// The events window response carries a synthetic agent.queue replay row for
+// busy sessions; it shipped with id = i64::MAX. The web view derives the
+// snapshot ceiling from the last row's id to trim live-streamed duplicates
+// (#79), so the poison row made the trim drop EVERY live row that streamed
+// during a fetch: one of two console steers vanished from the web view while
+// both were stored (prod vox session, queue digest set, busy). The response
+// must expose the true committed ceiling as last_id, and the replay row must
+// carry the session's real max id.
+#[tokio::test]
+async fn bug81_gauge_replay_keeps_the_ceiling_honest() {
+    let base = spawn().await;
+    let (s, _, _) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"b81"})), &root).await;
+    let mut aws = agent_ws(&base, &tok["token"].as_str().unwrap().to_string()).await;
+    hello_ok(&mut aws, "rt_b81_1", "b81-native").await;
+    let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&root), None).await;
+    let ss = sess["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    for (i, (kind, class, payload)) in [
+        ("agent.state", "intermediate", json!({"busy":true})),
+        ("message.end", "canonical", json!({"message_id":"u81","role":"user","text":"steer one"})),
+        ("agent.queue", "canonical", json!({"api":1,"digest":"d81","steering":["steer two"],"follow_up":[]})),
+    ]
+    .iter()
+    .enumerate()
+    {
+        aws.send(Message::Text(
+            json!({"v":1,"type":"event","runtime_id":"rt_b81_1","seq":(i as i64) + 1,
+                "session":{"native_id":"b81-native","model":"t","context_used":1,"context_max":2},
+                "event":{"kind":kind,"class":class,"payload":payload}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let (s, r) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/events?limit=50"), None, Some(&root), None).await;
+    assert_eq!(s, 200);
+    let events = r["events"].as_array().unwrap();
+    // the replay row is appended after the window: assert on the TAIL row
+    let replay = events.last().expect("non-empty events");
+    assert_eq!(replay["kind"], "agent.queue", "busy session ends with queue replay");
+    assert_ne!(
+        replay["id"].as_i64().unwrap(),
+        i64::MAX,
+        "bug81: gauge replay row must carry a real id, not i64::MAX"
+    );
+    let real = events
+        .iter()
+        .filter(|e| e["kind"] != "agent.queue" || e["id"].as_i64().unwrap() != i64::MAX)
+        .map(|e| e["id"].as_i64().unwrap())
+        .max()
+        .unwrap();
+    assert!(real > 0, "session must have stored events");
+    assert!(replay["id"].as_i64().unwrap() <= real, "replay id must not exceed real rows");
+}

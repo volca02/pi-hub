@@ -453,13 +453,22 @@ export function transcriptText(item: TranscriptItem): string {
     .join("");
 }
 
-/* A refetched window is the truth-sync point: every event row it contains
-   already carries its final, possibly chain-replaced, form - and its row ids
-   are the newest persisted ids (ids ascend globally). A streamed live item at
-   or below that ceiling is therefore superseded content under a stale id:
-   keeping it is the doubling bug every chain reinit exposed. Live items above
-   the ceiling arrived mid-refetch and are genuinely new - they stay. */
-export function liveAfter(live: EventRow[], lastLoadedId: number | null): EventRow[] {
-  if (lastLoadedId == null) return live;
-  return live.filter((e) => e.id > lastLoadedId);
+/* A refetched window is the truth-sync point. The live array is cleared when
+   a fetch starts, so whatever it holds at merge time streamed in DURING the
+   fetch. A streamed row dies only when provably already represented:
+   - the snapshot holds its exact id (plain duplicate delivery), or
+   - its id is below the window's floor: a genuinely fresh row is inserted at
+     the global max, so it can never sit under the page floor - that shape is
+     content the chain reinit superseded (the bug79 doubling).
+   What must NEVER drop: a raced row inside the window's id range the snapshot
+   skipped. Ids are assigned at INSERT, not at commit, so two same-second
+   commits can land id-first/commit-last and the snapshot misses the lower id
+   - bug81 range-trimmed (id <= window max) exactly such a row, and prod lost
+   one of two console steers; the synthetic i64::MAX queue-replay id armed the
+   range rule. Membership and a real floor cannot be poisoned by it. */
+export function liveAfter(
+  live: EventRow[],
+  win: { ids: ReadonlySet<number>; min: number | null },
+): EventRow[] {
+  return live.filter((e) => !win.ids.has(e.id) && !(win.min !== null && e.id < win.min));
 }
