@@ -33,6 +33,14 @@ export function useHubStore(onUnauthorized: () => void, ready: boolean): HubStor
   const [commands, setCommands] = useState<Record<string, Command[]>>({});
   const [wsConnected, setWsConnected] = useState(false);
 
+  // a reconnect means the socket missed whatever happened while it was
+  // dead: re-pull the world (sessions, installs) so live gauges - busy,
+  // unread transitions - are never left mid-story
+  useEffect(() => {
+    if (wsConnected) refresh().catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wsConnected]);
+
 
 
   const refresh = useCallback(async () => {

@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useAttention } from "../lib/attention";
 import type { Installation, Runtime, SessionSummary } from "../types";
 import { Badge, Button, Dot, Input, SessionStateGlyph, cx } from "./ui";
 import { api, errMsg } from "../lib/api";
@@ -107,6 +108,7 @@ export default function Sidebar({
   onClose?: () => void;
   className?: string;
 }) {
+  const attention = useAttention();
   const [q, setQ] = useState("");
 
   const needle = q.trim().toLowerCase();
@@ -267,6 +269,12 @@ export default function Sidebar({
                       <span className="mono shrink-0 text-[10px] text-violet-500/80" title="subagent session">
                         {"\u21B3"}
                       </span>
+                    ) : null}
+                    {attention.unread.has(s.id) && selectedId !== s.id ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-violet-500"
+                        title="finished while you were away"
+                      />
                     ) : null}
                     <span className="truncate text-[13px]">{sessionLabel(s)}</span>
                     {s.gap ? (

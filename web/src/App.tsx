@@ -3,6 +3,7 @@ import { ApiError } from "./lib/api";
 import { HubCtx, type Hub } from "./lib/hub";
 import { useHubStore } from "./lib/hubstore";
 import { navigate, useHashRoute } from "./lib/router";
+import { markSeen, observeSessions, useAttention } from "./lib/attention";
 import Login from "./components/Login";
 import Workspace from "./components/Workspace";
 import Tokens from "./components/Tokens";
@@ -121,6 +122,28 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
   // subscribe: clock format and palettes repaint open views instantly
   useSettings();
   const page = route[0] ?? "sessions";
+
+  /* attention: a generation that finished while this client was looking
+     elsewhere leaves a dot until the session is opened again */
+  const attention = useAttention();
+  const watchingSid = page === "sessions" || page === "" ? route[1] ?? null : null;
+  const sessions = hub?.sessions;
+  useEffect(() => {
+    if (sessions) observeSessions(sessions, { sid: watchingSid, hidden: document.hidden });
+  }, [sessions, watchingSid]);
+  useEffect(() => {
+    if (watchingSid) markSeen(watchingSid);
+  }, [watchingSid]);
+  useEffect(() => {
+    const onVis = () => {
+      if (!document.hidden && watchingSid) markSeen(watchingSid);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [watchingSid]);
+  useEffect(() => {
+    document.title = attention.count ? `(${attention.count}) pi-hub` : "pi-hub";
+  }, [attention.count]);
 
   const nav = (
     <>
