@@ -43,6 +43,12 @@ export default function piHubExtension(pi: ExtensionAPIT): void {
     if (!cfg.usable || !cfg.config?.endpoint || !cfg.credentials?.token) {
       return "pi-hub: not configured - cannot check for updates";
     }
+    // The bundle is unsigned; the transport is the only signature. Silent
+    // auto-adopt therefore runs on https (or loopback) only - a plaintext
+    // endpoint must be updated deliberately via /hub-update.
+    const url = cfg.config.endpoint;
+    const secure = url.startsWith("https://") || /^https?:\/\/(localhost|127\.|\[::1\])/.test(url);
+    if (!manual && !secure) return "skipped: auto-update requires https (run /hub-update manually)";
     const out = await checkAndUpdate({
       fetch: globalThis.fetch,
       endpoint: cfg.config.endpoint,

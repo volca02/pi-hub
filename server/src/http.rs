@@ -1784,6 +1784,15 @@ async fn spa(uri: axum::http::Uri, method: axum::http::Method) -> Response {
     }
     let path = p.trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
+    // The on-disk dev override joins the raw URL path: never let it escape
+    // its root (axum does not normalize ../ segments; --path-as-is reaches
+    // here intact).
+    if path.split('/').any(|seg| seg == "..") {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::from("not found"))
+            .unwrap();
+    }
     // Dev override: serve from an on-disk build directory instead of embed.
     if let Some(dir) = st_web_dist() {
         if let Ok(bytes) = tokio::fs::read(std::path::Path::new(&dir).join(path)).await {

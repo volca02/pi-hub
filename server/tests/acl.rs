@@ -306,3 +306,47 @@ async fn queue_survives_disconnect_and_dispatches_to_matching_session() {
     assert_eq!(c["status"], "completed", "{cmds:?}");
     let _ = ws.close(None).await;
 }
+
+#[tokio::test]
+async fn foreign_agent_cannot_report_command_status() {
+    let base = spawn().await;
+    let (s, _, _c) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    for name in ["alice", "bob"] {
+        let (s, _) = req(&base, "POST", "/api/v1/users", Some(json!({"username":name,"email":format!("{name}@t.l"),"password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+        assert_eq!(s, 201);
+    }
+    let alice = login(&base, "alice", "Us3r-Pass!").await;
+    let _bob = login(&base, "bob", "Us3r-Pass!").await;
+
+    // alice's runtime is live and she dispatches a prompt
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"a"})), &alice).await;
+    let mut aws = agent_ws(&base, &tok["token"].as_str().unwrap().to_string()).await;
+    hello_ok(&mut aws, "rt_alice_2", "al-native").await;
+    let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&alice), None).await;
+    let ss = sess["sessions"][0]["id"].as_str().unwrap().to_string();
+    let (_, cmd, _) = req_c0(&base, "POST", &format!("/api/v1/sessions/{ss}/commands"), Some(json!({"kind":"prompt","payload":{"text":"hi"}})), &alice).await;
+    let cid = cmd["command"]["id"].as_str().unwrap().to_string();
+
+    // bob's agent tries to complete alice's command
+    let (_, btok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"b"})), &login(&base, "bob", "Us3r-Pass!").await).await;
+    let mut bws = agent_ws(&base, &btok["token"].as_str().unwrap().to_string()).await;
+    hello_ok(&mut bws, "rt_bob_2", "bo-native").await;
+    bws.send(Message::Text(json!({"v":1,"type":"command.status","runtime_id":"rt_bob_2","command_id":cid,"status":"completed"}).to_string().into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (_, cmds) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/commands"), None, Some(&alice), None).await;
+    let mine = cmds["commands"].as_array().unwrap().iter().find(|c| c["id"] == json!(cid)).unwrap().clone();
+    assert_ne!(mine["status"], json!("completed"), "foreign agent completed a command it does not own");
+
+    // alice's own runtime may still complete it (guard must not break legit flow)
+    aws.send(Message::Text(json!({"v":1,"type":"command.status","runtime_id":"rt_alice_2","command_id":cid,"status":"completed"}).to_string().into())).await.unwrap();
+    for _ in 0..20 {
+        let (_, cmds) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/commands"), None, Some(&alice), None).await;
+        let mine = cmds["commands"].as_array().unwrap().iter().find(|c| c["id"] == json!(cid)).unwrap().clone();
+        if mine["status"] == json!("completed") { return; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("owner's own status report never landed");
+}

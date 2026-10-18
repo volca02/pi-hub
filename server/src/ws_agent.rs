@@ -91,6 +91,23 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
     }
     let hello = hello.unwrap();
     let runtime_id = hello.runtime_id.clone();
+    // runtime_id is agent-chosen and keys a global table: bound its shape so
+    // a hostile token cannot stuff oversized or path-ish ids into runtimes.
+    if runtime_id.len() > 128
+        || !runtime_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+    {
+        let _ = send_frame(&otx, &close_frame(4400)); // bad runtime_id shape
+        let _ = pump.await;
+        return;
+    }
+    }
+    let machine_name: Option<String> = hello
+        .machine_name
+        .clone()
+        .map(|m| m.chars().take(128).collect());
     let installation_id = auth.installation_id.clone();
     let key = RtKey {
         installation_id: installation_id.clone(),
@@ -125,7 +142,7 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
         .ok();
     sqlx::query("UPDATE installations SET machine_name = COALESCE(?2, machine_name), last_seen_at = ?1 WHERE id = ?3")
         .bind(now_ts())
-        .bind(&hello.machine_name)
+        .bind(&machine_name)
         .bind(&installation_id)
         .execute(&st.pool)
         .await
@@ -498,7 +515,7 @@ async fn handle_text(
         },
         "command.status" => match serde_json::from_str::<CommandStatusIn>(text) {
             Ok(cs) if cs.runtime_id == runtime_id => {
-                if handle_command_status(st, installation_id, runtime_id, &cs).await {
+                if handle_command_status(st, installation_id, runtime_id, auth.user_id, &cs).await {
                     return true;
                 }
             }
@@ -634,6 +651,7 @@ async fn handle_command_status(
     st: &AppState,
     installation_id: &str,
     runtime_id: &str,
+    user_id: i64,
     cs: &CommandStatusIn,
 ) -> bool {
     let valid = matches!(
@@ -644,13 +662,17 @@ async fn handle_command_status(
         tracing::debug!(command_id = %cs.command_id, "invalid command status ignored");
         return false;
     }
-    // Only the owner's runtime may report on a command.
+    // Only the command's OWNER (the user it was dispatched for) may report on
+    // it. Existence alone was not enough: any valid agent token that learned a
+    // command id could complete it, or flip an in-flight one back to pending
+    // for re-dispatch. Same-user multi-machine stays allowed.
     let owner: Option<i64> = sqlx::query_scalar("SELECT owner_user_id FROM commands WHERE id = ?1")
         .bind(&cs.command_id)
         .fetch_optional(&st.pool)
         .await
         .unwrap_or(None);
-    if owner.is_none() {
+    if owner != Some(user_id) {
+        tracing::warn!(command_id = %cs.command_id, "command status from non-owner rejected");
         return false;
     }
     st.agents

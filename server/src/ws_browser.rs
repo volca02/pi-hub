@@ -81,7 +81,7 @@ fn origin_allowed(st: &AppState, origin: &str, headers: &HeaderMap) -> bool {
     // Behind a proxy the public URL carries the canonical host.
     if let Some(pub_url) = &st.cfg.public_url {
         if let Some(p) = host_of(pub_url) {
-            if ohost == p || p.ends_with(&ohost) {
+            if ohost == p {
                 return true;
             }
         }

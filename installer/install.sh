@@ -132,7 +132,7 @@ FILES="index.ts config.ts protocol.ts outbox.ts chain.ts connection.ts lifecycle
 # installed. The list above is only the fallback (and the source-dir path).
 if [ -z "${SRC_DIR:-}" ] && [ -n "${SRC_URL:-}" ]; then
     MAN=$(curl -fsSL "${SRC_URL%/src}/manifest" 2>/dev/null || true)
-    LIST=$(printf '%s' "$MAN" | tr -d ' \n' | sed -n 's/.*"files":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' ' ')
+    LIST=$(printf '%s' "$MAN" | tr -d ' \n' | sed -n 's/.*"files":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' '\n' | grep -E '^[A-Za-z0-9._-]+\.ts$' | tr '\n' ' ')
     [ -n "$LIST" ] && FILES=$LIST
 fi
 
