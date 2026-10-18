@@ -59,6 +59,8 @@ export default function Conversation({
   const [loading, setLoading] = useState(false);
   const [older, setOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showSearch, setShowSearch] = useState(false);
+  const [seek, setSeek] = useState<number | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
@@ -77,6 +79,36 @@ export default function Conversation({
     return buildTranscript(rows);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rowKey]);
+
+  /* search jump: pull the window of history that ENDS at the hit (the
+     `before` cursor is exclusive, so ask for one past it), then let the
+     effect below scroll the hit into view once the blocks exist */
+  async function jumpTo(eventId: number) {
+    try {
+      const res = await api.get<{ events: EventRow[]; has_more?: boolean }>(
+        `/sessions/${encodeURIComponent(session.id)}/events?limit=${PAGE}&before=${eventId + 1}`,
+      );
+      setLive([]);
+      setLoaded({
+        events: Array.isArray(res?.events) ? res.events : [],
+        hasMore: res?.has_more ?? true,
+      });
+      atBottom.current = false;
+      setSeek(eventId);
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  }
+
+  useEffect(() => {
+    if (seek == null || loading) return;
+    const el = scrollRef.current?.querySelector(`[data-eids~="e${seek}"]`);
+    if (!el) return;
+    setSeek(null);
+    el.scrollIntoView({ block: "center" });
+    el.classList.add("ring-2", "ring-violet-500");
+    window.setTimeout(() => el.classList.remove("ring-2", "ring-violet-500"), 1800);
+  }, [seek, loading, loaded]);
 
   /* initial page */
   useEffect(() => {
@@ -288,6 +320,15 @@ export default function Conversation({
         </div>
         <button
           type="button"
+          onClick={() => setShowSearch((v) => !v)}
+          title="Search this transcript"
+          aria-label="Search this transcript"
+          className="shrink-0 rounded p-1 text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-300"
+        >
+          <Icon kind="search" className="size-3.5" />
+        </button>
+        <button
+          type="button"
           onClick={onArchive}
           title={session.archived ? "Bring this session back" : "Archive (hide) this session"}
           className="shrink-0 rounded px-1.5 py-1 text-[10px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-300"
@@ -306,6 +347,8 @@ export default function Conversation({
           </Button>
         ) : null}
       </header>
+
+      {showSearch ? <SearchBox sid={session.id} onJump={jumpTo} onClose={() => setShowSearch(false)} /> : null}
 
       {gap ? (
         <div className="border-b border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
@@ -346,7 +389,13 @@ export default function Conversation({
         {transcript.items
 
           .map((item) => (
-            <Item key={item.key} item={item} allSessions={allSessions} />
+            <div
+              key={item.key}
+              data-eids={item.events.map((e) => `e${e.id}`).join(" ")}
+              className="min-w-0 scroll-mt-2"
+            >
+              <Item item={item} allSessions={allSessions} />
+            </div>
           ))}
 
         {queued.map((c) => (
@@ -685,5 +734,110 @@ function ToolHl({ text, lang, max }: { text: string; lang?: string; max: string 
     >
       {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : text}
     </pre>
+  );
+}
+
+/* ------------------------------------ search ---- */
+
+interface SearchHit {
+  event_id: number;
+  kind: string;
+  created_at: string;
+  snippet: string;
+}
+
+/**
+ * Trigram search over this session's stored transcript. The server marks
+ * the matched span with \u0001 characters; odd fragments become <mark>.
+ * Clicking a hit pages the transcript to a window that contains it.
+ */
+function SearchBox({ sid, onJump, onClose }: { sid: string; onJump: (id: number) => void; onClose: () => void }) {
+  const [q, setQ] = useState("");
+  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const term = q.trim();
+    if (term.length < 3) {
+      setHits(null);
+      return;
+    }
+    let alive = true;
+    setSearching(true);
+    const t = window.setTimeout(() => {
+      api
+        .get<{ results: SearchHit[] }>(
+          `/sessions/${encodeURIComponent(sid)}/search?q=${encodeURIComponent(term)}`,
+        )
+        .then((res) => alive && setHits(Array.isArray(res?.results) ? res.results : []))
+        .catch(() => alive && setHits([]))
+        .finally(() => alive && setSearching(false));
+    }, 250);
+    return () => {
+      alive = false;
+      window.clearTimeout(t);
+    };
+  }, [q, sid]);
+
+  return (
+    <div
+      className="border-b border-black/10 bg-raised px-3 py-1.5 dark:border-white/10"
+      onKeyDown={(e) => {
+        if (e.key === "Escape") onClose();
+      }}
+    >
+      <input
+        ref={inputRef}
+        value={q}
+        onChange={(e) => setQ(e.target.value)}
+        placeholder="search transcript… (3+ characters)"
+        className="w-full rounded-md border border-black/10 bg-panel px-2 py-1 text-xs outline-none focus:border-violet-500 dark:border-white/10"
+      />
+      {searching ? (
+        <p className="meta mt-1 flex items-center gap-1.5">
+          <Spinner /> searching…
+        </p>
+      ) : null}
+      {hits && hits.length === 0 && q.trim().length >= 3 ? (
+        <p className="meta mt-1">no matches</p>
+      ) : null}
+      {hits && hits.length > 0 ? (
+        <ul className="mt-1 max-h-64 space-y-1 overflow-y-auto">
+          {hits.map((h) => (
+            <li key={`${h.event_id}:${h.kind}`}>
+              <button
+                className="block w-full rounded-md border border-black/5 px-2 py-1 text-left text-xs hover:border-violet-500/50 dark:border-white/5"
+                onClick={() => {
+                  onJump(h.event_id);
+                  onClose();
+                }}
+              >
+                <span className="meta flex items-center gap-2">
+                  <Icon kind={h.kind.startsWith("tool") ? "terminal" : h.kind === "message.end" ? "message" : "sparkle"} className="size-3" />
+                  {h.kind}
+                  <span className="ml-auto">{relTime(h.created_at)}</span>
+                </span>
+                <span className="msg mt-0.5 block truncate text-zinc-600 dark:text-zinc-400">
+                  {h.snippet.split("\u0001").map((part, i) =>
+                    i % 2 ? (
+                      <mark key={i} className="rounded-sm bg-violet-500/30 text-inherit">
+                        {part}
+                      </mark>
+                    ) : (
+                      part
+                    ),
+                  )}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   );
 }
