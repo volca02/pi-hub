@@ -49,3 +49,7 @@ after the doc is agreed.
 - Long-press Send on touch = queue (Enter/Alt+Enter equivalent for thumbs).
 - Copy link to session in the header.
 - hljs trim (bundle weight).
+
+## 7. Project icon
+- Pi icon (violet pi on gravel tile) as favicon + png fallback.
+- v2 candidate: PWA manifest with the same icon for phone install.
