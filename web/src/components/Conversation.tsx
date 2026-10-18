@@ -157,13 +157,15 @@ export default function Conversation({
   const streamKey = (() => {
     const last = transcript.items[transcript.items.length - 1];
     if (!last) return 0;
-    return (
-      last.key +
-      ":" +
-      (last.blocks?.reduce((n, b) => n + b.text.length, 0) ??
-        last.updates?.reduce((n, u) => n + u.length, 0) ??
-        last.events.length)
-    );
+    const body =
+      last.blocks?.reduce((n, b) => n + b.text.length, 0) ??
+      last.updates?.reduce((n, u) => n + u.length, 0) ??
+      last.events.length;
+    // payload-bearing rows (queue snapshots, compaction markers) update in
+    // place - without the payload size in the key the follow-scroll misses
+    // them and queued chips appear below the fold unnoticed
+    const payload = last.payload ? JSON.stringify(last.payload).length : 0;
+    return last.key + ":" + body + ":" + payload;
   })();
 
   useLayoutEffect(() => {
