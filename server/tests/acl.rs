@@ -440,3 +440,56 @@ async fn runtime_detach_clears_stale_busy() {
     }
     panic!("busy stayed set after the runtime disconnected");
 }
+
+#[tokio::test]
+async fn queue_gauge_survives_for_cold_readers() {
+    let base = spawn().await;
+    let (s, _, _c) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    let (s, _) = req(&base, "POST", "/api/v1/users", Some(json!({"username":"alice","email":"a@t.l","password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+    assert_eq!(s, 201);
+    let alice = login(&base, "alice", "Us3r-Pass!").await;
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"a"})), &alice).await;
+    let mut aws = agent_ws(&base, &tok["token"].as_str().unwrap().to_string()).await;
+    hello_ok(&mut aws, "rt_q_1", "q-native").await;
+    let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&alice), None).await;
+    let ss = sess["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    macro_rules! send_ev {
+        ($ev:expr, $seq:expr) => {
+            aws.send(Message::Text(
+                json!({"v":1,"type":"event","runtime_id":"rt_q_1","seq":$seq,"event":$ev}).to_string().into(),
+            ))
+            .await
+            .unwrap()
+        };
+    }
+    send_ev!(json!({"kind":"agent.state","class":"presence","payload":{"busy":true,"stamp":1}}), 1);
+    send_ev!(json!({"kind":"agent.queue","class":"intermediate","payload":{"digest":"abc123","steering":["hold this"],"follow_up":[],"api":1,"stamp":2}}), 2);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // a fresh cold reader sees the gauge even without the live event ever
+    // having reached the browser
+    let (_, evs) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/events"), None, Some(&alice), None).await;
+    let q = evs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == json!("agent.queue"))
+        .last()
+        .cloned();
+    assert!(q.is_some(), "cold view lost the queue gauge");
+    assert_eq!(q.unwrap()["payload"]["steering"][0], json!("hold this"));
+
+    // idle again (pi drains while settling): the gauge must not haunt the view
+    send_ev!(json!({"kind":"agent.state","class":"presence","payload":{"busy":false,"stamp":3}}), 3);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (_, evs) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/events"), None, Some(&alice), None).await;
+    let gone = !evs["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == json!("agent.queue") && e["payload"]["digest"] == json!("abc123"));
+    assert!(gone, "queue chips reappear on an idle session");
+}

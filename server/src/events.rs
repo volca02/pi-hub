@@ -447,6 +447,9 @@ pub async fn ingest_event(
         .await
         .ok();
     }
+    if kind == "agent.queue" {
+        save_queue_gauge(pool, &session_id, &payload).await;
+    }
 
     let out = cursor::ingest(&CursorInput::new(base, frame.seq, gap_from, has_gap, &above));
     // Every event is answered so the extension can retire it from the outbox;
@@ -902,6 +905,28 @@ pub async fn retention_prune(st: &AppState) {
 /// Create/refresh a runtime row on hello. The extension bundle digest and pi
 /// version ride hello (docs/internal-contract.md) - persisting them makes
 /// "which machine still runs a stale bundle" answerable with one SELECT.
+/// The queue digest is an LWW gauge like busy: the hub remembers the newest
+/// one per session so a cold reader sees the queue even when the extension's
+/// stamp rode a flap (intermediates drop first under outbox pressure) or the
+/// emitting process predates the mirror. Readers only see it while busy -
+/// pi drains its queue while settling, so queued text on an idle session is
+/// stale by definition.
+async fn save_queue_gauge(pool: &SqlitePool, session_id: &str, payload: &Value) {
+    let stamp = payload
+        .get("stamp")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_else(crate::db::now_ms);
+    let _ = sqlx::query(
+        "UPDATE sessions SET queue_json = ?1, queue_stamp = ?2
+          WHERE id = ?3 AND (queue_stamp IS NULL OR queue_stamp <= ?2)",
+    )
+    .bind(payload.to_string())
+    .bind(stamp)
+    .bind(session_id)
+    .execute(pool)
+    .await;
+}
+
 pub async fn ensure_runtime(
     pool: &SqlitePool,
     runtime_id: &str,
@@ -1029,6 +1054,10 @@ pub async fn ingest_event_chain(
             .await
             .ok();
         }
+    }
+
+    if kind == "agent.queue" {
+        save_queue_gauge(pool, &session_id, &payload).await;
     }
 
     let message_id = payload.get("message_id").and_then(|v| v.as_str()).map(String::from);

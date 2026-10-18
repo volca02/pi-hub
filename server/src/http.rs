@@ -1221,7 +1221,38 @@ async fn h_session_events(
     Query(q): Query<EventsQuery>,
 ) -> Result<Response, ApiError> {
     session_authorized(&st, &user, &id).await?;
-    let (events, has_more) = load_events(&st, &id, &q).await?;
+    let (mut events, has_more) = load_events(&st, &id, &q).await?;
+    // Gauge replay: the newest queue digest the hub ever saw, re-presented to
+    // every cold reader while the session is busy. The transcript reducer
+    // keeps agent.queue as a single in-place item, so appending is safe on
+    // any page. See migration 008.
+    let gauge: Option<(String, i64)> = sqlx::query_as(
+        "SELECT queue_json, queue_stamp FROM sessions
+          WHERE id = ?1 AND busy = 1 AND queue_json IS NOT NULL",
+    )
+    .bind(&id)
+    .fetch_optional(&st.pool)
+    .await
+    .map_err(sqlx_err)?;
+    if let Some((qj, stamp)) = gauge {
+        if let Ok(v) = serde_json::from_str::<Value>(&qj) {
+            if v.get("digest").filter(|d| !d.is_null()).is_some() {
+                let ts = (time::OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(stamp))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default();
+                events.push(crate::model::EventOut {
+                    id: i64::MAX,
+                    session_id: id.clone(),
+                    sequence: i64::MAX,
+                    kind: "agent.queue".into(),
+                    class: "intermediate".into(),
+                    payload: v,
+                    created_at: ts,
+                    batch: None,
+                });
+            }
+        }
+    }
     Ok(json_resp(
         StatusCode::OK,
         &json!({ "events": events, "has_more": has_more }),
