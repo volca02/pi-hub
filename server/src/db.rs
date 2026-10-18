@@ -86,10 +86,28 @@ pub async fn connect(database_url: &str, max_size: u32) -> Result<SqlitePool, Ap
         .run(&pool)
         .await
         .map_err(|e| AppError::Db(format!("migration failed: {e}")))?;
+    // busy is live presence, not history: nothing is generating before the
+    // first connection, and reconnecting agents re-publish their state.
+    sqlx::query("UPDATE sessions SET busy = 0")
+        .execute(&pool)
+        .await
+        .ok();
+    // busy_stamp is LWW-compared numerically; a TEXT stamp (SQLite affinity
+    // let one slip in) outranks every integer and wedges the gauge forever.
+    sqlx::query("UPDATE sessions SET busy_stamp = NULL WHERE typeof(busy_stamp) != 'integer'")
+        .execute(&pool)
+        .await
+        .ok();
     Ok(pool)
 }
 
 /// Current UTC timestamp in the same format the schema defaults use.
+/// Epoch milliseconds: the numeric clock for INTEGER stamp columns
+/// (`sessions.busy_stamp`) - RFC3339 strings must never bind there.
+pub fn now_ms() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64 / 1_000_000
+}
+
 pub fn now_ts() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)

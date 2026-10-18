@@ -401,6 +401,7 @@ export class Lifecycle {
           this.publishPresence();
         }
         if (s === "synced" && this.lastWorkerState !== "synced" && this.lastWorkerState !== "syncing") {
+            this.publishPresence(); // fresh connection edge: server restarts zero all busy gauges
             this.repostQueue(); // fresh connection edge: hub may have missed stamps
           this.syncCommands();
           this.onSynced?.();

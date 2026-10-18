@@ -402,3 +402,41 @@ async fn subagent_sessions_refuse_prompts_but_allow_interrupt() {
     let (st2, b2, _) = req_c0(&base, "POST", &format!("/api/v1/sessions/{cid}/commands"), Some(json!({"kind":"interrupt","payload":{}})), &alice).await;
     assert!(st2 == 201 || st2 == 200, "interrupt on a runaway child must stay usable: {st2} {b2:?}");
 }
+
+#[tokio::test]
+async fn runtime_detach_clears_stale_busy() {
+    let base = spawn().await;
+    let (s, _, _c) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    let (s, _) = req(&base, "POST", "/api/v1/users", Some(json!({"username":"alice","email":"a@t.l","password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+    assert_eq!(s, 201);
+    let alice = login(&base, "alice", "Us3r-Pass!").await;
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"a"})), &alice).await;
+    let mut aws = agent_ws(&base, &tok["token"].as_str().unwrap().to_string()).await;
+    hello_ok(&mut aws, "rt_busy_1", "busy-native").await;
+    aws.send(Message::Text(json!({"v":1,"type":"event","runtime_id":"rt_busy_1","seq":1,
+        "event":{"kind":"agent.state","class":"presence","payload":{"busy":true,"stamp":1000}}}).to_string().into())).await.unwrap();
+
+    let is_busy = |base: &String, alice: &Jar| {
+        let base = base.clone(); let alice = alice.clone();
+        async move {
+            let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&alice), None).await;
+            sess["sessions"].as_array().unwrap().iter().any(|s| s["busy"] == json!(true))
+        }
+    };
+    let mut saw_busy = false;
+    for _ in 0..20 {
+        if is_busy(&base, &alice).await { saw_busy = true; break; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(saw_busy, "agent.state busy never landed");
+
+    // hard disconnect mid-busy: the hub must stop claiming it is generating
+    let _ = aws.close(None).await;
+    for _ in 0..20 {
+        if !is_busy(&base, &alice).await { return; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("busy stayed set after the runtime disconnected");
+}

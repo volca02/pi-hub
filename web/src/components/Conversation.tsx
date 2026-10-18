@@ -555,6 +555,10 @@ function MessageItem({ item }: { item: TranscriptItem }) {
 }
 
 function ToolItem({ item, allSessions }: { item: TranscriptItem; allSessions: SessionSummary[] }) {
+  /* source code work belongs in plain sight: edit/write cards open by default
+     (same policy as the terminal's tool-expand extension); everything else
+     stays collapsed, and the Agent card opens itself via its peek panel */
+  const opensOpen = ["edit", "write"].includes((item.name ?? "").toLowerCase());
   const updates = item.updates ?? [];
   const output = [updates.join("\n"), item.output ?? ""].filter(Boolean).join("\n");
   const base = useMemo(
@@ -595,7 +599,7 @@ function ToolItem({ item, allSessions }: { item: TranscriptItem; allSessions: Se
       )}
     >
       <Collapsible
-        defaultOpen={false}
+        defaultOpen={opensOpen}
         summary={
           <span className="flex min-w-0 items-center gap-1.5">
             <Icon kind="wrench" className="size-3 opacity-60" />

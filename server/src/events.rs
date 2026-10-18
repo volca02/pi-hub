@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use crate::cursor::{self, CursorInput};
-use crate::db::{new_id, now_ts};
+use crate::db::{new_id, now_ms, now_ts};
 use crate::error::sqlx_err;
 use crate::model::*;
 use crate::state::AppState;
@@ -139,10 +139,20 @@ pub async fn set_session_active(
     .fetch_all(pool)
     .await?;
     for id in &ids {
-        sqlx::query("UPDATE sessions SET active_runtime_id = ?1, updated_at = ?2 WHERE id = ?3")
+        // Detaching (runtime_id = NULL) also clears busy: a disconnected
+        // runtime cannot be generating, and a stale busy=1 held sessions in
+        // the "running" state forever (observed with a torn-down subagent).
+        sqlx::query(
+            "UPDATE sessions SET active_runtime_id = ?1,
+                busy = CASE WHEN ?1 IS NULL THEN 0 ELSE busy END,
+                busy_stamp = CASE WHEN ?1 IS NULL THEN ?4 ELSE busy_stamp END,
+                updated_at = ?2
+              WHERE id = ?3",
+        )
             .bind(runtime_id)
             .bind(now_ts())
             .bind(id)
+            .bind(now_ms())
             .execute(pool)
             .await?;
     }
@@ -419,6 +429,25 @@ pub async fn ingest_event(
             > 0;
     }
 
+    // Live-path presence, mirroring the chain ingest: pre-chain bundles sent
+    // agent.state as plain event frames, and this path silently dropped them
+    // (only the chain path stamped the gauge). Stamps are optional here -
+    // absent ones fall back to receive time.
+    if kind == "agent.state" {
+        let busy = payload.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
+        let stamp = payload.get("stamp").and_then(|v| v.as_i64()).unwrap_or_else(now_ms);
+        sqlx::query(
+            "UPDATE sessions SET busy = ?1, busy_stamp = ?2
+              WHERE id = ?3 AND (busy_stamp IS NULL OR busy_stamp < ?2)",
+        )
+        .bind(busy as i64)
+        .bind(stamp)
+        .bind(&session_id)
+        .execute(pool)
+        .await
+        .ok();
+    }
+
     let out = cursor::ingest(&CursorInput::new(base, frame.seq, gap_from, has_gap, &above));
     // Every event is answered so the extension can retire it from the outbox;
     // holding the cursor (not the ack frame) is what signals an unresolved gap.
@@ -622,6 +651,7 @@ async fn apply_session_link(st: &AppState, parent_session_id: &str, kind: &str, 
     let name = agent.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let agent_id = agent.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let agent_type = agent.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let agent_status = agent.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if name.is_empty() || agent_id.is_empty() || parent_session_id.is_empty() {
         return;
     }
@@ -645,7 +675,8 @@ async fn apply_session_link(st: &AppState, parent_session_id: &str, kind: &str, 
     match child {
         Some(cid) => {
             let _ = sqlx::query(
-                "UPDATE sessions SET parent_session_id = ?1, agent_id = ?2, agent_type = ?3, updated_at = ?4
+                "UPDATE sessions SET parent_session_id = ?1, agent_id = ?2, agent_type = ?3, updated_at = ?4,
+                    busy = CASE WHEN ?6 IN ('completed', 'failed') THEN 0 ELSE busy END
                   WHERE id = ?5",
             )
             .bind(parent_session_id)
@@ -653,6 +684,7 @@ async fn apply_session_link(st: &AppState, parent_session_id: &str, kind: &str, 
             .bind(agent_type)
             .bind(now_ts())
             .bind(&cid)
+            .bind(&agent_status)
             .execute(&st.pool)
             .await;
             let _ = sqlx::query("DELETE FROM pending_links WHERE installation_id = ?1 AND child_name = ?2")
