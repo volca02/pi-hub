@@ -143,6 +143,9 @@ export default function Conversation({
     const el = scrollRef.current;
     if (!el) return;
     atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    /* infinite scroll up: reading history should not require discovering a
+       button at the far end of the scroll area */
+    if (el.scrollTop < 240 && loaded.hasMore && !older && !loading) void loadOlder();
   };
 
   const streamKey = (() => {
