@@ -76,6 +76,30 @@ must never be used to decide durable content - they die with the connection
 5. **Doctor/interop checks per kind**: history (walk a branch), gauge (stamp
    ordering), hint (pressure drop), command (dedupe + expire).
 
+## The eventual-consistency contract
+
+While connected, everything converges within a frame. During a partition the
+model degrades on purpose, and each kind states what "eventually consistent"
+means for it:
+
+- history: the hub shows the newest prefix it has, plus the "history
+  incomplete" gap marker while behind; when the agent returns, the chain
+  fast-forwards or resyncs - convergence is automatic and the UI's stale
+  rows are a prefix of the truth, never a contradiction of it.
+- gauges: the hub keeps showing the last stamped value; staleness is visible
+  because presence gauges die at the startup/detach sweep (busy=false is the
+  honest idle, not the last memory of busy). When the client returns, its
+  newest-stamp publish wins, and reconnects re-publish everything anyway.
+- hints: they simply stop; nothing accumulates to catch up on, by the hint
+  rule. The final state arrives as history when the partition heals.
+- commands: the ledger holds them durably and delivers at-least-once on
+  return; the sender watches status transitions, not transport luck.
+
+The honest limit: eventual only holds while the source of truth exists. A pi
+process that dies for good leaves the hub with the last durable prefix - that
+is archival, not convergence. Unread/attention is per-device by design and
+converges to nobody; that is correct, not a gap.
+
 ## Non-goals
 
 - Exactly-once anywhere: at-least-once + idempotent ids everywhere.
