@@ -110,12 +110,17 @@ export default function Conversation({
     window.setTimeout(() => el.classList.remove("ring-2", "ring-violet-500"), 1800);
   }, [seek, loading, loaded]);
 
+  /* switching sessions: the live tail belongs to the old session - drop it.
+     A refreshKey refetch does NOT clear (see merge note below). */
+  useEffect(() => {
+    setLive([]);
+  }, [session.id]);
+
   /* initial page */
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setError(null);
-    setLive([]);
     api
       .get<{ events: EventRow[]; has_more?: boolean }>(
         `/sessions/${encodeURIComponent(session.id)}/events?limit=${PAGE}`,
@@ -124,11 +129,17 @@ export default function Conversation({
         if (!alive) return;
         const events = Array.isArray(res?.events) ? res.events : [];
         setLoaded({ events, hasMore: res.has_more ?? events.length >= PAGE });
-        /* frames that streamed in DURING the fetch now exist inside the
-           window too - drop the streamed copies (see liveAfter) */
-        const lastId = events.length ? events[events.length - 1].id : null;
+        /* A refetch is a truth-sync point, not a blackout. Clearing live
+           here made the transcript shrink mid-stream: the scroller lost its
+           bottom (bug81: "scroll lock broken again") and streamed content
+           vanished until the window landed. Merge instead: live rows the
+           snapshot now contains (or pages under) die by the liveAfter rules,
+           raced rows stay (see liveAfter). */
+        const ids = new Set(events.map((e) => e.id));
+        const real = events.filter((e) => e.id >= 0);
+        const min = real.length ? real[0].id : null;
         setLive((prev) => {
-          const next = liveAfter(prev, lastId);
+          const next = liveAfter(prev, { ids, min });
           return next.length === prev.length ? prev : next;
         });
       })

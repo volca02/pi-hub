@@ -90,6 +90,9 @@ async function run() {
         send({ type: 'command.status', runtime_id: rt, command_id, status: 'executing', error: null });
         if (command === 'prompt') {
           await event('agent.state', 'presence', { busy: true });
+          // fidelity: pi's queue mirror stamps a digest while the turn runs,
+          // so busy window fetches carry the queue replay row (bug81 shape)
+          await event('agent.queue', 'canonical', { api: 1, digest: `mock-${command_id.slice(-4)}`, steering: ['queued while busy'], follow_up: [] });
           await event('message.start', 'intermediate', { message_id: `m${seq}`, role: 'user' });
           await event('message.end', 'canonical', {
             message_id: `m${seq}`, role: 'user', text: payload.text,

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyEvent, buildTranscript } from "../src/lib/transcript";
+import { applyEvent, buildTranscript, liveAfter } from "../src/lib/transcript";
 import type { EventRow } from "../src/types";
 
 const row = (id: number, kind: string, payload: unknown): EventRow =>
@@ -96,16 +96,27 @@ test("legacy user.queued chips: render, consume on echo, suppressed by agent.que
   expect(t2.items.filter((i) => i.kind === "user.queued").length).toBe(0);
 });
 
-/* regression: bug79 - doubling of streamed rows after chain reinit */
-test("refetch trims streamed copies: live items at/below the window ceiling die, newer stay", () => {
+/* regression: bug79 - doubling of streamed rows after chain reinit.
+ * regression: bug81 - a row that STREAMED IN DURING the fetch may legally be
+ * missing from the snapshot (ids are assigned at INSERT; commit order is not
+ * id order), so a range trim over the window max deletes a live, committed
+ * message: prod lost one of two steers. A live row dies only when either the
+ * snapshot contains it, or it was already live BEFORE the fetch started (so
+ * the snapshot could have seen it and did not - it is gone). */
+test("refetch dedups streamed copies by snapshot membership and floor, raced rows stay", () => {
   const streamed = [row(10, "message.end", { message_id: "m1", role: "assistant", text: "hi" }),
                     row(12, "message.end", { message_id: "m2", role: "assistant", text: "again" })];
-  // window refetched after a chain reinit: same content persisted as fresh
-  // ids up to 20 -> both streamed rows are stale copies
-  expect(liveAfter(streamed, 20).length).toBe(0);
-  // nothing persisted yet (empty window): keep everything
-  expect(liveAfter(streamed, null)).toEqual(streamed);
-  // a frame arrived mid-refetch beyond the ceiling: it stays live
-  const newer = [...streamed, row(25, "message.start", { message_id: "m3", role: "assistant" })];
-  expect(liveAfter(newer, 20).map((e) => e.id)).toEqual([25]);
+  // exact-id copies die; the floor (window min) catches superseded content
+  expect(liveAfter(streamed, { ids: new Set([10, 21]), min: 10 }).map((e) => e.id)).toEqual([12]);
+  expect(liveAfter(streamed, { ids: new Set([20, 21, 22]), min: 20 }).length).toBe(0);
+  expect(liveAfter(streamed, { ids: new Set(), min: null }).map((e) => e.id)).toEqual([10, 12]);
+  // bug81 race: live id 20 streamed mid-fetch, snapshot skipped it because
+  // id 21 committed first - the old range rule (id <= max) deleted this row
+  const racing = [row(20, "message.end", { message_id: "m2", role: "user", text: "steer two" }),
+                  row(25, "message.start", { message_id: "m3", role: "assistant" })];
+  expect(liveAfter(racing, { ids: new Set([19, 21, 22]), min: 19 }).map((e) => e.id)).toEqual([20, 25]);
+  // the synthetic queue replay row once carried i64::MAX, arming the range
+  // rule against every live row; membership + a real floor ignore the poison
+  const poison = [...streamed, row(2, "message.end", { message_id: "m3", role: "user", text: "y" })];
+  expect(liveAfter(poison, { ids: new Set([Number.MAX_SAFE_INTEGER, 1]), min: 1 }).map((e) => e.id)).toEqual([10, 12, 2]);
 });

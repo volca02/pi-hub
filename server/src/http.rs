@@ -1241,10 +1241,14 @@ async fn h_session_events(
                 let ts = (time::OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(stamp))
                     .format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_default();
+                // bug81: the replay row must not carry i64::MAX - readers
+                // derive snapshot rules from row ids and the synthetic MAX
+                // poisoned the live trim. A negative id can never alias a
+                // stored row and can never look like a ceiling.
                 events.push(crate::model::EventOut {
-                    id: i64::MAX,
+                    id: -(stamp % 1_000_000_000) - 1,
                     session_id: id.clone(),
-                    sequence: i64::MAX,
+                    sequence: -(stamp % 1_000_000_000) - 1,
                     kind: "agent.queue".into(),
                     class: "intermediate".into(),
                     payload: v,
