@@ -483,8 +483,11 @@ pub async fn session_for_native(
     if let Some(sid) = crate::events::cached_session(st, installation_id, native_id) {
         return Some(sid);
     }
+    // origin_hub_id = '' : machine agents only ever see sessions this hub
+    // owns; federated replicas are invisible to the agent protocol
     let sid: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+        "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2
+           AND origin_hub_id = ''",
     )
     .bind(installation_id)
     .bind(native_id)

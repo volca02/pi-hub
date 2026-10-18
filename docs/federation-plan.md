@@ -1,8 +1,8 @@
 # Federation build plan (DETAIL)
 
-Date: 2026-10-18. Status: PLANNED - execution starts only when
-federation-design.md is agreed. This doc is the file-level map; the design doc
-owns the WHY, this one owns the WHAT and WHERE.
+Date: 2026-10-18. Status: **phases 1+2 SHIPPED server-side** (see
+"As implemented" at the end); phases 3-4 next. This doc is the file-level
+map; the design doc owns the WHY, this one owns the WHAT and WHERE.
 
 Invariant carried through every phase: **one writer per session (its owner
 hub); everyone else is a projection.** Every task below either builds a
@@ -183,3 +183,49 @@ Each phase ships green (all existing suites + the new matrix rows for that
 phase) and alone. Nothing in phases 1-4 changes agent or browser wire shapes
 except additive fields, so machines mid-update stay correct - the same
 transition discipline that made sync v3 boring to deploy.
+
+## As implemented — phases 1+2 (2026-10-18, ledger #80)
+
+Server-side replication is live-tested (tests/federation.rs, two hubs in one
+process). Status: Phase 1 done, Phase 2 done (protocol evolved), Phase 3+
+not started. Deltas from the plan, each proven by a failing test first:
+
+- **hub_id lives in the `meta` table**, not a file: one fewer moving part,
+  and it travels with `VACUUM INTO` backups automatically.
+- **The dialect is symmetric refs/want/push**, not hello-time ref
+  negotiation + push-only. Both directions of a link advertise refs of
+  sessions *this hub owns* (`origin_hub_id = ''`); a hub answers `want`
+  with descendant-or-reinit pushes; `push.ack` closes the loop. Dial vs
+  accept decides only who connects and who authenticates. Consequences
+  that the plan's one-shot negotiation would have missed:
+  - no persistent outbox needed: a link that reconnects converges via
+    refs comparison (worst case reinit), the same law as chain sync v2;
+  - N:N pairs need no routing table - every link independently converges
+    and the origin rule means replicas can never be re-served (f_refs test).
+- **Freshness** rides `broadcast_session`: every local change signals a
+  debounced (250ms) touched-refs frame; a 25s full-refs ticker is the
+  backstop. The wake value of that signal must be inserted into the
+  touched set - dropping it made isolated changes (a lone busy gauge)
+  wait for the ticker (caught by the LWW test, fixed same day).
+- **Peer installation rows** (`peer_installations`) carry replicas under
+  the existing (installation_id, native_id) uniqueness; machine agents
+  cannot resolve replica sessions (`session_for_native` filters
+  origin), and `upsert_session` refuses replica rows outright.
+- **Auth**: peer secrets are `phpeer_...` tokens, hashed like machine
+  tokens, verified only against `peers.token_hash` (`/peer/ws`). Dial
+  rows store the pasted secret; accept rows only the hash, shown once.
+- **One live link per pairing**: a second upgrade gets 409. Self-links
+  (same hub_id) are refused before binding (f_auth test covers 401 + self).
+- **Reachability honesty**: summary carries `origin_hub_id`,
+  `origin_label`, `origin_reachable` (peers.state == 'up'). Killing the
+  peer's real socket grays replicas within a poll (f_gray test kills a
+  TCP relay, because aborting axum's accept loop does not close
+  established connections - fake link-loss tests the fake).
+- sqlx sqlite trap: `query_scalar::<Option<String>>` decodes a NULL TEXT
+  column as `Some("")`; one-tuple `query_as` decodes NULL correctly.
+  A phantom `base: ""` turned every reinit want into a rejected
+  fast-forward push. Use tuples for nullable scalars.
+
+Config surface implemented so far: nothing new (hub_id needs no env);
+`GET/POST /api/v1/peers`, `DELETE /api/v1/peers/{id}`, `GET` returns
+state/last_seen for the UI. Settings > Peers page is Phase 4 work.

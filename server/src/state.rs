@@ -30,6 +30,12 @@ pub struct AppState {
     queue_rx:
         Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<String>>>>,
     pub limits: Arc<crate::error::RateLimiter>,
+    /// This hub's durable identity ('hub_...'), minted at first boot.
+    pub hub_id: String,
+    /// Session ids whose data changed locally; the peer manager debounces
+    /// these into ref advertisements on the dial links. No peers = no
+    /// subscribers = sending is a no-op: federation stays fully dormant.
+    pub peer_tx: Arc<tokio::sync::broadcast::Sender<String>>,
 }
 
 impl AppState {
@@ -42,6 +48,9 @@ impl AppState {
         let pool = crate::db::connect(&cfg.database_url, max_conn).await?;
         let (tx, _rx) = broadcast::channel::<Arc<FanMsg>>(2048);
         let (qtx, qrx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (ptx, _prx) = tokio::sync::broadcast::channel::<String>(1024);
+        drop(_prx);
+        let hub_id = crate::db::hub_id(&pool).await?;
         // Browser subscribers attach on demand; the dummy receiver is dropped.
         drop(_rx);
         Ok(Self {
@@ -54,6 +63,8 @@ impl AppState {
             queue_tx: Arc::new(qtx),
             queue_rx: Arc::new(std::sync::Mutex::new(Some(qrx))),
             limits: Arc::new(crate::error::RateLimiter::new()),
+            hub_id,
+            peer_tx: Arc::new(ptx),
         })
     }
 
@@ -106,6 +117,7 @@ impl AppState {
                 }
             });
         }
+        crate::peers::spawn_manager(self.clone());
         let s = self.clone();
         let mut rx = self.queue_rx.lock().unwrap_or_else(|p| p.into_inner()).take();
         tokio::spawn(async move {

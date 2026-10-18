@@ -201,6 +201,26 @@ pub fn prune_backups(dir: &std::path::Path, keep: u32) -> std::io::Result<usize>
 }
 
 /// `inst_`/`ss_`/`cmd_` + 24 hex chars.
+/// The hub's durable identity: minted once, survives every restart, never
+/// derived from anything that moves (hostname, db path). Peers key replicas
+/// and loop-guard on it.
+pub async fn hub_id(pool: &SqlitePool) -> Result<String, AppError> {
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key = 'hub_id'")
+            .fetch_optional(pool)
+            .await?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let id = new_id("hub");
+    sqlx::query("INSERT INTO meta(key, value) VALUES('hub_id', ?1) ON CONFLICT(key) DO NOTHING")
+        .bind(&id)
+        .execute(pool)
+        .await?;
+    tracing::info!(hub_id = %id, "hub identity minted");
+    Ok(id)
+}
+
 pub fn new_id(prefix: &str) -> String {
     let mut b = [0u8; 12];
     crate::auth::fill_random(&mut b);

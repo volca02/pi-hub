@@ -51,13 +51,24 @@ pub async fn upsert_session(
     m: &SessionMetaIn,
     set_active: bool,
 ) -> Result<String, sqlx::Error> {
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
+    let existing: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, origin_hub_id FROM sessions WHERE installation_id = ?1 AND native_id = ?2",
     )
     .bind(installation_id)
     .bind(&m.native_id)
     .fetch_optional(pool)
     .await?;
+    // One writer per session (federation): a replica row belongs to a peer
+    // hub; only the peer link may feed it. A machine agent that somehow
+    // resolves a replica is refused here rather than double-writing.
+    if let Some((_, origin)) = existing.as_ref() {
+        if !origin.is_empty() {
+            return Err(sqlx::Error::Protocol(
+                "replica session: owned by another hub".into(),
+            ));
+        }
+    }
+    let existing = existing.map(|(id, _)| id);
     let now = now_ts();
     let id = match existing {
         Some(id) => id,

@@ -59,6 +59,9 @@ pub fn router(state: AppState) -> Router {
         .route("/install.sh", get(h_install_sh))
         .route("/ext/src/{name}", get(h_ext_src))
         .route("/ext/manifest", get(h_ext_manifest))
+        .route("/peers", get(h_peers).post(h_peers_create))
+        .route("/peers/{id}", axum::routing::delete(h_peers_delete))
+        .route("/peer/ws", get(h_ws_peer))
         .route("/agent/ws", get(crate::ws_agent::h_agent_ws))
         .route("/browser/ws", get(crate::ws_browser::h_browser_ws));
 
@@ -73,6 +76,103 @@ pub fn router(state: AppState) -> Router {
         // Everything that is not the API is the SPA (index.html fallback).
         .fallback(spa)
         .with_state(state)
+}
+
+// ------------------------------------------------------------ federation
+// Peer link ingress (direction=accept rows) + the pairing registry.
+// The link protocol itself lives in peers.rs.
+
+async fn h_ws_peer(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    // Same secret recipe as the agent WS: header or ?auth= query (the token
+    // alphabet is url-safe, no encoding surprises).
+    let secret = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(String::from)
+        .or_else(|| {
+            uri.query().and_then(|q| {
+                q.split('&')
+                    .find_map(|kv| kv.strip_prefix("auth="))
+                    .map(String::from)
+            })
+        });
+    let Some(secret) = secret else {
+        return json_resp(StatusCode::UNAUTHORIZED, &json!({"error": "unauthorized"}));
+    };
+    match crate::peers::accept_auth(&st.pool, &secret).await {
+        None => json_resp(StatusCode::UNAUTHORIZED, &json!({"error": "unauthorized"})),
+        Some(p) if p.state == "up" => {
+            // one live link per pairing: the second would fight for the same
+            // replica rows for no benefit
+            json_resp(StatusCode::CONFLICT, &json!({"error": "peer_already_linked"}))
+        }
+        Some(p) => {
+            ws.on_upgrade(move |socket| crate::peers::run_link(st, p, crate::peers::Skt::Axum(socket)))
+        }
+    }
+}
+
+async fn h_peers(State(st): State<AppState>, _user: UserOut) -> Result<Response, ApiError> {
+    Ok(json_resp(
+        StatusCode::OK,
+        &json!({ "peers": crate::peers::list_peers(&st.pool).await }),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct PeerCreateIn {
+    label: String,
+    direction: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+    /// required for direction=dial: the secret the other hub minted
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+async fn h_peers_create(
+    State(st): State<AppState>,
+    user: UserOut,
+    JsonLimited(body): JsonLimited<PeerCreateIn>,
+) -> Result<Response, ApiError> {
+    match crate::peers::create_peer(
+        &st.pool,
+        user.id,
+        &body.label,
+        &body.direction,
+        body.endpoint.as_deref(),
+        body.secret.as_deref(),
+    )
+    .await
+    {
+        None => Err(ApiError::bad_request_msg(
+            "invalid_peer",
+            "label + direction required; dial needs endpoint + the peer's secret",
+        )),
+        Some((id, secret)) => {
+            // The secret appears exactly once, ever - same discipline as
+            // machine tokens. Hand-carry it to the other hub.
+            Ok(json_resp(StatusCode::CREATED, &json!({"id": id, "secret": secret})))
+        }
+    }
+}
+
+async fn h_peers_delete(
+    State(st): State<AppState>,
+    _user: UserOut,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    if crate::peers::delete_peer(&st.pool, &id).await {
+        Ok(json_resp(StatusCode::OK, &json!({"deleted": id})))
+    } else {
+        Err(ApiError::not_found("not_found"))
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -177,13 +277,15 @@ pub(crate) struct SessionRow {
     parent_session_id: Option<String>,
     agent_id: Option<String>,
     agent_type: Option<String>,
+    #[sqlx(default)]
+    origin_hub_id: String,
 }
 
 async fn session_row(pool: &sqlx::SqlitePool, id: &str) -> Result<SessionRow, ApiError> {
     sqlx::query_as::<_, SessionRow>(
         "SELECT id, installation_id, owner_user_id, native_id, name, cwd, model, thinking_level,
                 context_used, context_max, active_runtime_id, archived, busy, updated_at,
-                parent_session_id, agent_id, agent_type
+                parent_session_id, agent_id, agent_type, origin_hub_id
            FROM sessions WHERE id = ?1",
     )
     .bind(id)
@@ -286,10 +388,35 @@ pub(crate) async fn session_summary(
         },
         agent_id: row.agent_id.clone(),
         agent_type: row.agent_type.clone(),
+        origin_hub_id: row.origin_hub_id.clone(),
+        origin_label: if row.origin_hub_id.is_empty() {
+            None
+        } else {
+            sqlx::query_scalar("SELECT label FROM peers WHERE hub_id = ?1")
+                .bind(&row.origin_hub_id)
+                .fetch_optional(&st.pool)
+                .await
+                .unwrap_or(None)
+        },
+        origin_reachable: if row.origin_hub_id.is_empty() {
+            true
+        } else {
+            sqlx::query_scalar::<_, String>("SELECT state FROM peers WHERE hub_id = ?1")
+                .bind(&row.origin_hub_id)
+                .fetch_optional(&st.pool)
+                .await
+                .unwrap_or(None)
+                .as_deref()
+                == Some("up")
+        },
     })
 }
 
 pub(crate) async fn broadcast_session(st: &AppState, session_id: &str) {
+    // Federation hook: local changes become debounced ref advertisements.
+    // No peers = no subscribers = send() is a no-op; the subsystem stays
+    // fully dormant on standalone hubs.
+    let _ = st.peer_tx.send(session_id.to_string());
     if let Ok(s) = session_summary(st, session_id).await {
         let owner = match session_row(&st.pool, session_id).await {
             Ok(r) => r.owner_user_id,

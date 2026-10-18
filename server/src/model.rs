@@ -166,6 +166,14 @@ pub struct SessionSummaryOut {
     pub parent_name: Option<String>,
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
+    /// '' when this hub owns the session. A hub id marks a replica: the
+    /// home hub stays the single writer; reachability keeps the UI honest.
+    #[serde(default)]
+    pub origin_hub_id: String,
+    #[serde(default)]
+    pub origin_label: Option<String>,
+    #[serde(default)]
+    pub origin_reachable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
