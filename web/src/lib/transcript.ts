@@ -36,6 +36,8 @@ export interface TranscriptItem {
   output?: string;
   isError?: boolean;
   toolDone?: boolean;
+  /** Agent tool: pi-subagents id linking this card to a child hub session */
+  agentId?: string;
   /* gap / status */
   gap?: { from: number; to: number };
   busy?: boolean;
@@ -106,6 +108,8 @@ function toolEnd(ev: EventRow): TranscriptItem {
     isError: !!p.is_error,
     toolDone: true,
     updates: [],
+    // Agent cards keep the child join key (pi-subagents stamps agent_id)
+    ...(typeof p.agent_id === "string" && p.agent_id ? { agentId: p.agent_id } : {}),
   };
 }
 

@@ -60,6 +60,12 @@ export interface SessionSummary {
   gap: boolean;
   pending_commands: number;
   busy?: boolean;
+  /** subagent lineage (session.link): set on child sessions spawned by an
+   * Agent-tool call in another session; parent_name avoids a second fetch */
+  parent_session_id?: string | null;
+  parent_name?: string | null;
+  agent_id?: string | null;
+  agent_type?: string | null;
 }
 
 export type EventClass = "canonical" | "intermediate" | "presence" | string;
@@ -139,6 +145,8 @@ export interface ToolEndPayload {
   is_error: boolean;
   output?: string;
   args?: string; // chain entries carry the call args (pi keeps them on the assistant entry)
+  /** pi-subagents: links an Agent card to the child session */
+  agent_id?: string;
 }
 export interface AgentStatePayload {
   busy: boolean;

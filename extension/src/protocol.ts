@@ -111,7 +111,8 @@ export type EventKind =
   | "session.compact"
   | "agent.queue"
   | "agent.commands"
-  | "session.compacting";
+  | "session.compacting"
+  | "session.link";
 
 /** Class of each event kind, per the contract. */
 export function classOf(kind: EventKind): EventClass {
@@ -130,6 +131,9 @@ export function classOf(kind: EventKind): EventClass {
       // accessible command registry (pi.getCommands stamps): latest wins
     case "session.compacting":
       // live in-progress marker; session.compact is its durable replacement
+    case "session.link":
+      // pi-subagents bridge: side-effects sessions.parent_session_id on the
+      // server at ingest; the row itself is scratch (never in a window)
     case "message.start":
     case "message.delta":
     case "tool.update":

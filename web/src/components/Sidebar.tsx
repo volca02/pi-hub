@@ -122,12 +122,18 @@ export default function Sidebar({
   // them. Installation/runtime plumbing is collapsed behind a details line -
   // it exists for debugging, not for navigation.
   const groups = useMemo(() => {
-    type G = { machine: string; sessions: SessionSummary[]; insts: Installation[] };
+    type G = {
+      machine: string;
+      sessions: SessionSummary[];
+      insts: Installation[];
+      /* parents first, each followed by its subagent children (↳ rows) */
+      ordered: Array<{ s: SessionSummary; sub: boolean }>;
+    };
     const map = new Map<string, G>();
     const g = (machine: string): G => {
       let e = map.get(machine);
       if (!e) {
-        e = { machine, sessions: [], insts: [] };
+        e = { machine, sessions: [], insts: [], ordered: [] };
         map.set(machine, e);
       }
       return e;
@@ -147,7 +153,28 @@ export default function Sidebar({
       e.sessions.sort(
         (a, b) => Number(b.active) - Number(a.active) || sessionLabel(a).localeCompare(sessionLabel(b)),
       );
-      out.push({ ...e, live: runtimes.some((r) => r.connected), runtimes });
+      // Subagent children hang under their parent instead of floating as
+      // separate top-level rows. Orphans (parent filtered out or unseen)
+      // render normally - a dropped link must never drop the session.
+      const ids = new Set(e.sessions.map((x) => x.id));
+      const kids = new Map<string, SessionSummary[]>();
+      const tops: SessionSummary[] = [];
+      for (const x of e.sessions) {
+        const p = x.parent_session_id && ids.has(x.parent_session_id) ? x.parent_session_id : null;
+        if (p) {
+          const arr = kids.get(p);
+          if (arr) arr.push(x);
+          else kids.set(p, [x]);
+        } else tops.push(x);
+      }
+      const ordered: Array<{ s: SessionSummary; sub: boolean }> = [];
+      for (const t of tops) {
+        ordered.push({ s: t, sub: false });
+        for (const c of (kids.get(t.id) ?? []).sort((a, b) => b.updated_at.localeCompare(a.updated_at))) {
+          ordered.push({ s: c, sub: true });
+        }
+      }
+      out.push({ ...e, ordered, live: runtimes.some((r) => r.connected), runtimes });
     }
     out.sort((a, b) => a.machine.localeCompare(b.machine));
     return out;
@@ -221,8 +248,8 @@ export default function Sidebar({
               <div className="meta px-1.5">connected, no sessions</div>
             ) : null}
 
-            {grp.sessions.map((s) => (
-              <div key={s.id} className="group relative">
+            {grp.ordered.map(({ s, sub }) => (
+              <div key={s.id} className={cx("group relative", sub && "ml-3")}>
                 <RowActions session={s} onDone={onRefresh} />
                 <button
                   onClick={() => onSelect(s.id)}
@@ -236,6 +263,11 @@ export default function Sidebar({
                   )}
                 >
                   <span className="flex items-center gap-1.5">
+                    {sub ? (
+                      <span className="mono shrink-0 text-[10px] text-violet-500/80" title="subagent session">
+                        {"\u21B3"}
+                      </span>
+                    ) : null}
                     <span className="truncate text-[13px]">{sessionLabel(s)}</span>
                     {s.gap ? (
                       <span title="history incomplete" className="text-amber-500">

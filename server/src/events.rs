@@ -97,6 +97,30 @@ pub async fn upsert_session(
     .bind(&now)
     .execute(pool)
     .await?;
+    // A subagent link announced by the parent may have been waiting for
+    // exactly this row (the parent almost always speaks first).
+    let pending: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT parent_session_id, agent_id, agent_type FROM pending_links
+          WHERE installation_id = ?1 AND child_name = ?2",
+    )
+    .bind(installation_id)
+    .bind(&m.name)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((pid, aid, atype)) = pending {
+        sqlx::query("UPDATE sessions SET parent_session_id = ?1, agent_id = ?2, agent_type = ?3 WHERE id = ?4")
+            .bind(&pid)
+            .bind(&aid)
+            .bind(&atype)
+            .bind(&id)
+            .execute(pool)
+            .await?;
+        sqlx::query("DELETE FROM pending_links WHERE installation_id = ?1 AND child_name = ?2")
+            .bind(installation_id)
+            .bind(&m.name)
+            .execute(pool)
+            .await?;
+    }
     Ok(id)
 }
 
@@ -435,6 +459,7 @@ pub async fn ingest_event(
     if inserted {
         fanout_event(st, &session_id, runtime_id, frame.seq, &kind, class, &payload).await;
         apply_session_meta(st, &session_id, &kind, &payload).await;
+        apply_session_link(st, &session_id, &kind, &payload).await;
         // An erased (archived-away) session re-pops the moment the agent
         // reports real activity for it again. Runs before the summary
         // broadcast below so browsers see archived=false immediately.
@@ -580,6 +605,80 @@ async fn apply_session_meta(st: &AppState, session_id: &str, kind: &str, payload
     .execute(&st.pool)
     .await
     .map_err(sqlx_err);
+}
+
+/// `session.link` (docs: pi-subagents bridge): the parent runtime tells the
+/// hub which of its Agent-tool children it just spawned. Children report to
+/// the hub independently (pi loads pi-hub inside them too) under the session
+/// name `<type>#<agent_id[0..8]>` - a deterministic join key, so the link is
+/// pure server-side bookkeeping on the sessions table. The event row itself
+/// is intermediate scratch; if the child has not announced itself yet the
+/// link parks in pending_links until upsert_session sweeps it.
+async fn apply_session_link(st: &AppState, parent_session_id: &str, kind: &str, payload: &Value) {
+    if kind != "session.link" {
+        return;
+    }
+    let Some(agent) = payload.get("agent") else { return };
+    let name = agent.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let agent_id = agent.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let agent_type = agent.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() || agent_id.is_empty() || parent_session_id.is_empty() {
+        return;
+    }
+    let installation: Option<String> =
+        sqlx::query_scalar("SELECT installation_id FROM sessions WHERE id = ?1")
+            .bind(parent_session_id)
+            .fetch_optional(&st.pool)
+            .await
+            .unwrap_or(None);
+    let Some(installation) = installation else { return };
+    let child: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions WHERE installation_id = ?1 AND name = ?2 AND id != ?3
+          ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&installation)
+    .bind(name)
+    .bind(parent_session_id)
+    .fetch_optional(&st.pool)
+    .await
+    .unwrap_or(None);
+    match child {
+        Some(cid) => {
+            let _ = sqlx::query(
+                "UPDATE sessions SET parent_session_id = ?1, agent_id = ?2, agent_type = ?3, updated_at = ?4
+                  WHERE id = ?5",
+            )
+            .bind(parent_session_id)
+            .bind(agent_id)
+            .bind(agent_type)
+            .bind(now_ts())
+            .bind(&cid)
+            .execute(&st.pool)
+            .await;
+            let _ = sqlx::query("DELETE FROM pending_links WHERE installation_id = ?1 AND child_name = ?2")
+                .bind(&installation)
+                .bind(name)
+                .execute(&st.pool)
+                .await;
+            // sidebar refresh: the child summary now carries the lineage
+            broadcast_session(st, &cid).await;
+        }
+        None => {
+            let _ = sqlx::query(
+                "INSERT OR REPLACE INTO pending_links
+                   (child_name, installation_id, parent_session_id, agent_id, agent_type, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .bind(name)
+            .bind(&installation)
+            .bind(parent_session_id)
+            .bind(agent_id)
+            .bind(agent_type)
+            .bind(now_ts())
+            .execute(&st.pool)
+            .await;
+        }
+    }
 }
 
 async fn broadcast_session(st: &AppState, session_id: &str) {
@@ -955,6 +1054,7 @@ pub async fn ingest_event_chain(
     if inserted {
         fanout_event(st, &session_id, runtime_id, frame.seq, &kind, class, &payload).await;
         apply_session_meta(st, &session_id, &kind, &payload).await;
+        apply_session_link(st, &session_id, &kind, &payload).await;
         if matches!(class, EventClass::Canonical) {
             unerase_session(pool, &session_id).await?;
         }
@@ -1131,6 +1231,95 @@ mod snapshot_tests {
         .unwrap();
         assert_eq!(rows, 1);
         assert!(last.contains("review"), "latest registry applied: {last}");
+    }
+
+    #[tokio::test]
+    async fn subagent_links_resolve_in_either_order() {
+        let st = state().await;
+        let frame = |seq: i64, native: &str, name: Option<&str>, event: Value| EventIn {
+            v: Some(1),
+            runtime_id: "rt_a".into(),
+            seq,
+            session: Some(SessionMetaIn {
+                native_id: Some(native.into()),
+                path: None,
+                name: name.map(|n| n.to_string()),
+                cwd: Some("/tmp".into()),
+                model: None,
+                thinking_level: None,
+                context_used: None,
+                context_max: None,
+            }),
+            event,
+        };
+        let link = |seq: i64, agent_name: &str, id: &str, atype: &str| {
+            frame(
+                seq,
+                "native-parent",
+                None,
+                json!({"kind": "session.link", "agent": {"name": agent_name, "id": id, "type": atype}}),
+            )
+        };
+
+        // parent announces first: child row does not exist yet -> parked, applied on upsert
+        ingest_event(&st, "inst_a", 1, "rt_a", &link(10, "Explore#aaaa1111", "aaaa1111-2222", "Explore"))
+            .await
+            .unwrap();
+        let parked: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pending_links WHERE child_name = 'Explore#aaaa1111'")
+                .fetch_one(&st.pool)
+                .await
+                .unwrap();
+        assert_eq!(parked, 1, "link waits for the child to introduce itself");
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &frame(11, "native-child-a", Some("Explore#aaaa1111"), json!({"kind": "agent.state", "busy": true})),
+        )
+        .await
+        .unwrap();
+
+        // child announces first: link applies immediately
+        ingest_event(
+            &st,
+            "inst_a",
+            1,
+            "rt_a",
+            &frame(12, "native-child-b", Some("Explore#bbbb2222"), json!({"kind": "agent.state", "busy": true})),
+        )
+        .await
+        .unwrap();
+        ingest_event(&st, "inst_a", 1, "rt_a", &link(13, "Explore#bbbb2222", "bbbb2222-3333", "Explore"))
+            .await
+            .unwrap();
+
+        let linked: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT s.name, s.parent_session_id, s.agent_type FROM sessions s
+              WHERE s.name IN ('Explore#aaaa1111','Explore#bbbb2222')",
+        )
+        .fetch_all(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(linked.len(), 2, "both children exist");
+        for (name, parent, atype) in &linked {
+            assert!(parent.is_some(), "{name} must carry its parent link");
+            assert_eq!(atype.as_deref(), Some("Explore"));
+            assert_eq!(
+                parent.as_deref(),
+                Some(
+                    sqlx::query_scalar::<_, String>("SELECT id FROM sessions WHERE native_id = 'native-parent'")
+                        .fetch_one(&st.pool)
+                        .await
+                        .unwrap()
+                        .as_str()
+                ),
+                "link points at the parent session"
+            );
+        }
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_links").fetch_one(&st.pool).await.unwrap();
+        assert_eq!(left, 0, "resolved links leave the parking lot");
     }
 
     #[tokio::test]

@@ -245,6 +245,12 @@ export interface ToolExecutionEndEventT {
   result: unknown;
   isError: boolean;
 }
+/** pi-subagents puts { agentId } here for Agent tool results. */
+export interface ToolResultDetailsT {
+  agentId?: string;
+  status?: string;
+  subagentType?: string;
+}
 export interface ModelSelectEventT {
   type: "model_select";
   model: ModelInfoT;

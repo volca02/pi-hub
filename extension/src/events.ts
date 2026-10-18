@@ -417,15 +417,58 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       } catch {
         output = "";
       }
-      lc.enqueue("tool.end", {
+      const toolEnd: Record<string, unknown> = {
         tool_call_id: String(event.toolCallId ?? ""),
         message_id: index.messageIdFor(String(event.toolCallId ?? "")),
         name: String(event.toolName ?? "tool"),
         is_error: Boolean(event.isError),
         output: truncate(output, MAX_OUTPUT_BYTES),
-      });
+      };
+      // Agent tool: pi-subagents stamps result.details.agentId - the join
+      // key between this card and the child's own hub session (SubagentPeek)
+      const agentId = (event as { result?: { details?: { agentId?: unknown } } }).result?.details
+        ?.agentId;
+      if (String(event.toolName ?? "") === "Agent" && typeof agentId === "string" && agentId) {
+        toolEnd.agent_id = agentId;
+      }
+      lc.enqueue("tool.end", toolEnd);
     }),
   );
+
+  // pi-subagents bridge (installed on some machines only): the parent's
+  // spawn notifications ride the shared extension event bus. Each becomes a
+  // session.link stamp; the server books the child session's parent. Without
+  // the subagents package installed these events never fire and nothing
+  // here has any effect - the feature degrades to zero, not to errors.
+  const bus = (pi as unknown as {
+    events?: { on?: (ev: string, h: (d: unknown) => void) => unknown };
+  }).events;
+  if (bus && typeof bus.on === "function") {
+    const link = (status: string) => (data: unknown) => {
+      try {
+        const d = data as { id?: unknown; type?: unknown; description?: unknown };
+        const id = typeof d?.id === "string" ? d.id : "";
+        const type = typeof d?.type === "string" ? d.type : "";
+        if (!id || !type) return;
+        lc.enqueue("session.link", {
+          agent: {
+            id,
+            type,
+            status,
+            description: typeof d.description === "string" ? d.description : "",
+            // pi-subagents names the child session exactly this
+            name: `${type}#${id.slice(0, 8)}`,
+          },
+        });
+      } catch {
+        /* bridge is observation only */
+      }
+    };
+    bus.on("subagents:created", link("queued"));
+    bus.on("subagents:started", link("running"));
+    bus.on("subagents:completed", link("completed"));
+    bus.on("subagents:failed", link("failed"));
+  }
 
   pi.on(
     "model_select",
@@ -524,7 +567,13 @@ export function buildSnapshot(
           });
         }
       } else if (role === "toolResult") {
-        const tr = msg as unknown as { toolCallId?: string; toolName?: string; content?: unknown; isError?: boolean };
+        const tr = msg as unknown as {
+          toolCallId?: string;
+          toolName?: string;
+          content?: unknown;
+          isError?: boolean;
+          details?: { agentId?: unknown };
+        };
         push({
           role: "tool",
           tool_call_id: String(tr.toolCallId ?? ""),
@@ -532,7 +581,10 @@ export function buildSnapshot(
           text: truncate(textOf(tr.content), textCap),
           is_error: Boolean(tr.isError),
           ts_ms: ts,
-        });
+          ...(tr.toolName === "Agent" && typeof tr.details?.agentId === "string" && tr.details.agentId
+            ? { agent_id: tr.details.agentId }
+            : {}),
+        } as HistoryMessage);
       }
     } catch {
       /* skip malformed entry */

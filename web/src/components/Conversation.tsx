@@ -1,5 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
+import { SubagentPeek } from "./SubagentPeek";
+import { navigate } from "../lib/router";
 import { buildTranscript, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
@@ -29,8 +31,11 @@ export default function Conversation({
   onArchive,
   onCommandsChanged,
   onPiCommands,
+  allSessions,
 }: {
   session: SessionSummary;
+  /** every session the user owns: subagent cards resolve children here */
+  allSessions: SessionSummary[];
   refreshKey: number;
   /** browser socket health: the header says "reconnecting" when it is down */
   wsConnected: boolean;
@@ -44,6 +49,7 @@ export default function Conversation({
   /** pi's accessible slash-command registry (agent.commands stamps) */
   onPiCommands: (cmds: SlashCommand[]) => void;
 }) {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   const [loaded, setLoaded] = useState<Loaded>({ events: [], hasMore: false });
   const [live, setLive] = useState<EventRow[]>([]);
   const [loading, setLoading] = useState(false);
@@ -216,6 +222,15 @@ export default function Conversation({
           {sessionLabel(session)}
         </h1>
         <SessionStateGlyph busy={session.busy === true} online={session.state === "active"} />
+        {session.parent_session_id ? (
+          <button
+            onClick={() => navigate(`/sessions/${session.parent_session_id}`)}
+            className="mono shrink-0 rounded-full border border-violet-500/40 bg-violet-500/10 px-1.5 py-px text-[10px] text-violet-700 hover:bg-violet-500/20 dark:text-violet-300"
+            title={`spawned by: ${session.parent_name ?? "parent session"}`}
+          >
+            subagent · {session.agent_type ?? "agent"} ↩
+          </button>
+        ) : null}
         {session.state === "active" ? null : (
           <span
             className={cx(
@@ -306,7 +321,7 @@ export default function Conversation({
         {transcript.items
 
           .map((item) => (
-            <Item key={item.key} item={item} />
+            <Item key={item.key} item={item} allSessions={allSessions} />
           ))}
 
         {queued.map((c) => (
@@ -362,12 +377,12 @@ function QueuedEcho({ cmd, onCancel }: { cmd: Command; onCancel: () => void }) {
   );
 }
 
-const Item = memo(function Item({ item }: { item: TranscriptItem }) {
+const Item = memo(function Item({ item, allSessions }: { item: TranscriptItem; allSessions: SessionSummary[] }) {
   switch (item.kind) {
     case "message":
       return <MessageItem item={item} />;
     case "tool":
-      return <ToolItem item={item} />;
+      return <ToolItem item={item} allSessions={allSessions} />;
     case "agent.commands":
       return null; /* registry feeds the composer menu, never the transcript */
     case "history.gap":
@@ -537,7 +552,7 @@ function MessageItem({ item }: { item: TranscriptItem }) {
   );
 }
 
-function ToolItem({ item }: { item: TranscriptItem }) {
+function ToolItem({ item, allSessions }: { item: TranscriptItem; allSessions: SessionSummary[] }) {
   const updates = item.updates ?? [];
   const output = [updates.join("\n"), item.output ?? ""].filter(Boolean).join("\n");
   const base = useMemo(
@@ -549,6 +564,16 @@ function ToolItem({ item }: { item: TranscriptItem }) {
   const ag =
     presentAgentProgress(updates.length ? updates[updates.length - 1] : undefined) ??
     (item.toolDone ? presentAgentProgress(item.output) : null);
+  /* Agent tool card: pi-subagents stamps result.details.agentId (carried on
+     the tool.end payload, live and durable). The child session carries the
+     same id - matching them turns this card into a live window into the
+     subagent's own hub session. */
+  const agentId = item.agentId;
+  const child = agentId
+    ? allSessions.find(
+        (s) => s.agent_id === agentId || (s.name?.split("#")[1] && agentId.startsWith(s.name.split("#")[1]!)),
+      )
+    : undefined;
   const pres: ToolPresentation = ag
     ? {
         title: ag.title,
@@ -603,6 +628,7 @@ function ToolItem({ item }: { item: TranscriptItem }) {
           <ToolPre text={pres.body} lang={pres.bodyKind === "code" ? pres.lang : undefined} max="" />
         ) : null}
       </Collapsible>
+      {child ? <SubagentPeek child={child} agentId={agentId} /> : null}
     </div>
   );
 }

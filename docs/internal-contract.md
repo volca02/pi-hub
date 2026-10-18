@@ -85,6 +85,7 @@ Event kinds (in `event.kind`), class in parens:
 - `tool.update` (intermediate) `{tool_call_id, name, text}`
 - `tool.end` (canonical) `{tool_call_id, message_id, name, is_error, output:truncated ≤16KiB}`
 - `agent.state` (presence) `{busy:boolean}`
+- `session.link` (intermediate) `{agent:{id,type,name,status,description}}` - pi-subagents bridge: the PARENT runtime stamps this (from pi.events `subagents:*`); the server books `sessions.parent_session_id/agent_id/agent_type` on the CHILD row (join: child session name == `${type}#${id.slice(0,8)}`; parked in pending_links if the child has not announced yet). The row itself is scratch.
 - `session.meta` (canonical) `{name?,model?,thinking_level?,cwd?,context_used?,context_max?}`
 - `history.snapshot` (canonical) `{messages:[ …history message objects below… ]}` — full authoritative replacement for live transcript: server replaces all `message.*`/`tool.*` canonical events for that session with synthesized canonical events from snapshot, resets per-runtime cursor baseline
 - `history.gap` (canonical) `{from,to}` explicit loss marker

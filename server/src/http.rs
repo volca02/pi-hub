@@ -173,12 +173,16 @@ pub(crate) struct SessionRow {
     archived: i64,
     busy: i64,
     updated_at: String,
+    parent_session_id: Option<String>,
+    agent_id: Option<String>,
+    agent_type: Option<String>,
 }
 
 async fn session_row(pool: &sqlx::SqlitePool, id: &str) -> Result<SessionRow, ApiError> {
     sqlx::query_as::<_, SessionRow>(
         "SELECT id, installation_id, owner_user_id, native_id, name, cwd, model, thinking_level,
-                context_used, context_max, active_runtime_id, archived, busy, updated_at
+                context_used, context_max, active_runtime_id, archived, busy, updated_at,
+                parent_session_id, agent_id, agent_type
            FROM sessions WHERE id = ?1",
     )
     .bind(id)
@@ -269,6 +273,18 @@ pub(crate) async fn session_summary(
         gap,
         pending_commands: pending,
         busy: row.busy != 0,
+        parent_session_id: row.parent_session_id.clone(),
+        parent_name: match &row.parent_session_id {
+            Some(pid) => sqlx::query_scalar("SELECT name FROM sessions WHERE id = ?1")
+                .bind(pid)
+                .fetch_optional(&st.pool)
+                .await
+                .unwrap_or(None)
+                .flatten(),
+            None => None,
+        },
+        agent_id: row.agent_id.clone(),
+        agent_type: row.agent_type.clone(),
     })
 }
 

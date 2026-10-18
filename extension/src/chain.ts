@@ -100,6 +100,11 @@ export function mapEntry(e: SessionEntryT, toolArgs?: Map<string, string>): Chai
       };
       const args = tcId ? toolArgs?.get(tcId) : undefined;
       if (typeof args === "string" && args) payload.args = truncate(args, MAX_TEXT);
+      // durable Agent cards keep the child join key (SubagentPeek after reload)
+      const det = (tr as { details?: { agentId?: unknown } }).details;
+      if (tr.toolName === "Agent" && typeof det?.agentId === "string" && det.agentId) {
+        payload.agent_id = det.agentId;
+      }
       return { entry_id: e.id, parent_id: null, kind: "tool.end", payload };
     }
     return null;

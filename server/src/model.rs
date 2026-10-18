@@ -59,7 +59,7 @@ pub fn known_event_kind(kind: &str) -> Option<EventClass> {
         // Legacy shim: sessions on pre-agent.queue bundles still emit per-item
         // user.queued rows. Live-only (never in history windows) so chips are
         // transient by construction; disappears once the session /reloads.
-        | "user.queued" => EventClass::Intermediate,
+        | "user.queued" | "session.link" => EventClass::Intermediate,
         "message.end" | "tool.start" | "tool.end" | "session.meta" | "history.snapshot"
         | "history.gap" | "session.compact" => EventClass::Canonical,
         "agent.state" => EventClass::Presence,
@@ -159,6 +159,13 @@ pub struct SessionSummaryOut {
     pub pending_commands: i64,
     /// agent presence (busy flag from stamped agent.state; chain runtimes)
     pub busy: bool,
+    /// subagent lineage (session.link): parent hub session + pi-subagents
+    /// identity. parent_name rides along so breadcrumbs need no extra fetch.
+    pub parent_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_name: Option<String>,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

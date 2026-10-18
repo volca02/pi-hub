@@ -204,6 +204,7 @@ export default function Workspace({ route }: { route: string[] }) {
             <Conversation
               key={session.id}
               session={session}
+              allSessions={hub.sessions}
               refreshKey={refreshKey}
               wsConnected={hub.wsConnected}
               registerTail={registerTail}
