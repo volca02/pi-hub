@@ -38,6 +38,14 @@ pub struct Config {
     pub retention_hours: i64,
     /// `PI_HUB_RETENTION_MAX_ROWS` — rows/session before pruning transient events.
     pub retention_max_rows: i64,
+    /// `PI_HUB_BACKUP_DIR` — online backup directory; default: backups/ beside the db file.
+    pub backup_dir: Option<String>,
+    /// `PI_HUB_BACKUP_INTERVAL_SECS` — VACUUM INTO cadence; 0 disables backups.
+    pub backup_interval_secs: u64,
+    /// `PI_HUB_BACKUP_KEEP` — timestamped snapshots kept before the oldest dies.
+    pub backup_keep: u32,
+    /// `PI_HUB_ARCHIVE_AFTER_DAYS` — auto-archive sessions idle this long; 0 disables.
+    pub archive_after_days: i64,
     /// SQLite pool size (1 in tests, so writes are fully serialized).
     pub max_conn: u32,
     /// On-disk SPA directory used when serving `../web/dist` from a source tree
@@ -64,6 +72,10 @@ impl Default for Config {
             retention_tick_secs: 600,
             retention_hours: 24,
             retention_max_rows: 20_000,
+            backup_dir: None,
+            backup_interval_secs: 6 * 3600,
+            backup_keep: 28,
+            archive_after_days: 0,
             max_conn: 10,
             web_dist_path: std::path::PathBuf::from("../web/dist"),
         }
@@ -133,6 +145,16 @@ impl Config {
         });
         set("PI_HUB_RETENTION_MAX_ROWS", &mut |c, v| {
             c.retention_max_rows = v.parse().unwrap_or(c.retention_max_rows)
+        });
+        set("PI_HUB_BACKUP_DIR", &mut |c, v| c.backup_dir = Some(v.to_string()));
+        set("PI_HUB_BACKUP_INTERVAL_SECS", &mut |c, v| {
+            c.backup_interval_secs = v.parse().unwrap_or(c.backup_interval_secs)
+        });
+        set("PI_HUB_BACKUP_KEEP", &mut |c, v| {
+            c.backup_keep = v.parse().unwrap_or(c.backup_keep)
+        });
+        set("PI_HUB_ARCHIVE_AFTER_DAYS", &mut |c, v| {
+            c.archive_after_days = v.parse().unwrap_or(c.archive_after_days)
         });
 
         for (k, v) in overrides.iter() {

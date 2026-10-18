@@ -64,10 +64,18 @@ published by default.
 | `PI_HUB_TRUST_PROXY` | `false` | honor `X-Forwarded-*` |
 | `PI_HUB_MAX_EVENT_BYTES` | `65536` | per-event payload cap |
 | `PI_HUB_INSTALL_SCRIPT` | `installer/install.sh` | path served at `/api/v1/install.sh` |
+| `PI_HUB_BACKUP_DIR` | `backups/` beside the db | online `VACUUM INTO` snapshot directory |
+| `PI_HUB_BACKUP_INTERVAL_SECS` | `21600` (6h) | snapshot cadence; `0` disables |
+| `PI_HUB_BACKUP_KEEP` | `28` | snapshots kept (28 x 6h = 7 days) |
+| `PI_HUB_ARCHIVE_AFTER_DAYS` | `0` (off) | auto-hide sessions idle this long; archives stay recoverable from the sidebar |
 
 ## Operations
 
 - Health: `GET /healthz` (process), `GET /readyz` (DB).
+- Backups: every interval the server writes one self-consistent file under
+  `PI_HUB_BACKUP_DIR` (`VACUUM INTO`, WAL-safe while writing). Restore = stop
+  the server, copy the newest snapshot onto the db path, start. No WAL
+  sidecar races, no exec-into-the-container.
 - Logs: structured JSON on stdout; tokens and prompt content are never logged.
 - Token revocation immediately disconnects the installation's agent sockets.
 - Queue: prompts are durable server-side FIFO per session and only execute

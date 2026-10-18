@@ -75,8 +75,37 @@ impl AppState {
             loop {
                 t.tick().await;
                 crate::events::retention_prune(&s).await;
+                crate::events::auto_archive(&s.pool, s.cfg.archive_after_days).await;
             }
         });
+        let s = self.clone();
+        let interval = self.cfg.backup_interval_secs;
+        if interval > 0 {
+            tokio::spawn(async move {
+                let mut t = tokio::time::interval(std::time::Duration::from_secs(interval));
+                loop {
+                    t.tick().await;
+                    let dir = match crate::db::url_path(&s.cfg.database_url)
+                        .and_then(|p| std::path::Path::new(&p).parent().map(|d| d.to_path_buf()))
+                    {
+                        Some(parent) => parent.join("backups"),
+                        None => std::path::PathBuf::new(),
+                    };
+                    let dir = match &s.cfg.backup_dir {
+                        Some(explicit) => std::path::PathBuf::from(explicit),
+                        None if !dir.as_os_str().is_empty() => dir.clone(),
+                        None => {
+                            tracing::warn!("backups configured but db path has no directory; skipping");
+                            continue;
+                        }
+                    };
+                    match crate::db::snapshot_backup(&s.pool, &dir, s.cfg.backup_keep).await {
+                        Ok(f) => tracing::info!(file = %f.display(), "online backup written"),
+                        Err(e) => tracing::warn!(error = %e, "online backup failed"),
+                    }
+                }
+            });
+        }
         let s = self.clone();
         let mut rx = self.queue_rx.lock().unwrap_or_else(|p| p.into_inner()).take();
         tokio::spawn(async move {

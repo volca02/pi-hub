@@ -25,6 +25,7 @@ async fn spawn() -> String {
         max_conn: 1,
         heartbeat_interval_ms: 15_000,
         dispatch_tick_secs: 15,
+        backup_interval_secs: 0,
         ..Default::default()
     };
     let state = pi_hub_server::AppState::build(cfg).await.unwrap();

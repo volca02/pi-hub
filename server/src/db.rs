@@ -147,9 +147,99 @@ pub fn ts_minus_secs(secs: i64) -> String {
         .unwrap_or_default()
 }
 
+/// One online snapshot: `VACUUM INTO` writes a complete, WAL-consistent
+/// copy as a single statement, so disaster recovery is one file copied onto
+/// the db path - no WAL race, no podman cp of a mid-write database. Files
+/// carry sortable timestamps and the directory is pruned to `keep`.
+pub async fn snapshot_backup(
+    pool: &SqlitePool,
+    dir: &std::path::Path,
+    keep: u32,
+) -> Result<std::path::PathBuf, AppError> {
+    std::fs::create_dir_all(dir).map_err(|e| AppError::Db(format!("backup dir: {e}")))?;
+    let tmp = dir.join("pi-hub.snapshot.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    sqlx::query("VACUUM INTO ?1")
+        .bind(tmp.to_string_lossy().to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::Db(format!("vacuum into: {e}")))?;
+    let stamp: String = now_ts()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let final_path = dir.join(format!("pihub-{stamp}.db"));
+    std::fs::rename(&tmp, &final_path).map_err(|e| AppError::Db(format!("backup rename: {e}")))?;
+    prune_backups(dir, keep)?;
+    Ok(final_path)
+}
+
+/// Keep the newest `keep` snapshots named pihub-*.db (timestamps sort
+/// lexicographically); return how many died. Foreign files are untouchable.
+pub fn prune_backups(dir: &std::path::Path, keep: u32) -> std::io::Result<usize> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("pihub-") && n.ends_with(".db"))
+        .collect();
+    names.sort();
+    let mut dead = 0;
+    if names.len() > keep as usize {
+        for n in &names[..names.len() - keep as usize] {
+            if std::fs::remove_file(dir.join(n)).is_ok() {
+                dead += 1;
+            }
+        }
+    }
+    Ok(dead)
+}
+
 /// `inst_`/`ss_`/`cmd_` + 24 hex chars.
 pub fn new_id(prefix: &str) -> String {
     let mut b = [0u8; 12];
     crate::auth::fill_random(&mut b);
     format!("{prefix}{}", hex::encode(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snapshot_backup_copies_live_data_and_prunes_old_files() {
+        let dir = std::env::temp_dir().join(format!("pihub-bkp-{}", new_id("")));
+        let cfg_url = format!("sqlite://{}/hub.db?mode=rwc", dir.display());
+        let pool = connect(&cfg_url, 1).await.unwrap();
+        sqlx::query("INSERT INTO users (username, email, password_hash, role) VALUES ('u', 'u@x', 'x', 'admin')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let bdir = dir.join("backups");
+        let file = snapshot_backup(&pool, &bdir, 5).await.unwrap();
+        assert!(file.exists());
+
+        // the snapshot is a real, openable database that contains the write
+        let check = connect(&format!("sqlite://{}", file.display()), 1).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username='u'")
+            .fetch_one(&check)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        check.close().await;
+
+        // pruning is date-name driven; plant files and count survivors
+        for day in ["01", "02", "03"] {
+            std::fs::write(bdir.join(format!("pihub-2026-09-{day}T000000Z.db")), b"x").unwrap();
+        }
+        std::fs::write(bdir.join("unrelated.txt"), b"x").unwrap();
+        let dead = prune_backups(&bdir, 2).unwrap();
+        // keep=2 of four: the two oldest planted files die
+        assert_eq!(dead, 2);
+        assert!(!bdir.join("pihub-2026-09-01T000000Z.db").exists());
+        assert!(bdir.join("pihub-2026-09-03T000000Z.db").exists());
+        assert!(bdir.join("unrelated.txt").exists());
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

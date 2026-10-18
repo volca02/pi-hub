@@ -902,6 +902,31 @@ pub async fn retention_prune(st: &AppState) {
     }
 }
 
+/// Opt-in graveyard sweep: sessions with no event for `days` and not busy
+/// leave the live list. Nothing is deleted - archived is a visibility bit
+/// the sidebar can flip back - which is why this may run unattended while
+/// the event GC above is the one that must never touch canonical rows.
+pub async fn auto_archive(pool: &SqlitePool, days: i64) {
+    if days <= 0 {
+        return;
+    }
+    let cutoff = crate::db::ts_minus_secs(days.saturating_mul(86_400));
+    let r = sqlx::query(
+        "UPDATE sessions SET archived = 1
+         WHERE archived = 0 AND COALESCE(busy, 0) = 0
+           AND COALESCE((SELECT MAX(created_at) FROM session_events e
+                          WHERE e.session_id = sessions.id), updated_at) < ?1",
+    )
+    .bind(&cutoff)
+    .execute(pool)
+    .await;
+    if let Ok(r) = r {
+        if r.rows_affected() > 0 {
+            tracing::info!(archived = r.rows_affected(), "auto-archive");
+        }
+    }
+}
+
 /// Create/refresh a runtime row on hello. The extension bundle digest and pi
 /// version ride hello (docs/internal-contract.md) - persisting them makes
 /// "which machine still runs a stale bundle" answerable with one SELECT.
@@ -1544,5 +1569,52 @@ mod snapshot_tests {
         .unwrap();
         assert_eq!(ack, 1, "empty claim is refused; cursor held");
         assert_eq!(canonical_texts(&st).await, vec!["keep me"]);
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    async fn pool() -> SqlitePool {
+        let dir = std::env::temp_dir().join(format!("pihub-arch-{}", crate::db::new_id("")));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::Config {
+            database_url: format!("sqlite://{}/t.db?mode=rwc", dir.display()),
+            max_conn: 1,
+            ..Default::default()
+        };
+        crate::AppState::build(cfg).await.unwrap().pool
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_hide_and_busy_or_fresh_ones_stay() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO users (id, username, email, password_hash, role) VALUES (1,'u','u@x','x','admin')")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO installations (id, user_id) VALUES ('inst_a', 1)")
+            .execute(&pool).await.unwrap();
+        for id in ["ss_old", "ss_new", "ss_busy"] {
+            sqlx::query("INSERT INTO sessions (id, installation_id, owner_user_id, native_id) VALUES (?1,'inst_a',1,?1)")
+                .bind(id).execute(&pool).await.unwrap();
+        }
+        let old = crate::db::ts_minus_secs(40 * 86_400);
+        sqlx::query("UPDATE sessions SET updated_at = ?1 WHERE id IN ('ss_old','ss_busy')")
+            .bind(&old).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE sessions SET busy = 1 WHERE id = 'ss_busy'")
+            .execute(&pool).await.unwrap();
+
+        auto_archive(&pool, 30).await;
+
+        let archived = |id: &'static str| {
+            let p = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT archived FROM sessions WHERE id=?1")
+                    .bind(id).fetch_one(&p).await.unwrap()
+            }
+        };
+        assert_eq!(archived("ss_old").await, 1);
+        assert_eq!(archived("ss_new").await, 0);
+        assert_eq!(archived("ss_busy").await, 0);
     }
 }
