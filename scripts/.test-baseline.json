@@ -1,6 +1,6 @@
 {
   "tests": {
-    "server": 80,
+    "server": 82,
     "extension": 81,
     "web": 11
   },

@@ -437,6 +437,96 @@ async fn f_auth_and_self_link_rejected() {
     panic!("self-link never got rejected (state should be down, hub_id unbound)");
 }
 
+/// bug80c: a hub restart must not keep claiming a live link. Stale 'up'
+/// rows used to 409 the reconnecting peer forever at the HTTP door.
+#[tokio::test]
+async fn bug80c_stale_link_state_swept_at_boot() {
+    let dir = std::env::temp_dir().join(format!("pihub-fedb-{}", uuidish()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}/hub.db?mode=rwc", dir.display());
+    let mk = || pi_hub_server::Config {
+        web_dist_path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../web/dist"),
+        database_url: url.clone(),
+        bind: "127.0.0.1:0".into(),
+        cookie_secure: false,
+        max_conn: 1,
+        heartbeat_interval_ms: 15_000,
+        dispatch_tick_secs: 15,
+        backup_interval_secs: 0,
+        ..Default::default()
+    };
+    let st = pi_hub_server::AppState::build(mk()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, username, email, password_hash, role)
+         VALUES (1, 'r', 'r@t.l', 'x', 'admin')",
+    )
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO peers (id, label, direction, token_hash, owner_user, state)
+         VALUES ('phs', 'x', 'dial', 'aa', 1, 'up')",
+    )
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    drop(st);
+    let st2 = pi_hub_server::AppState::build(mk()).await.unwrap();
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM peers WHERE id = 'phs'")
+            .fetch_one(&st2.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "down", "restart must not pretend a dead link is live");
+}
+
+/// bug80b: pairing the same two hubs in BOTH directions (a cautious
+/// user's "just in case") must converge to ONE live link per pair, bind
+/// the REMOTE id (never our own), and leave no zombie binding.
+#[tokio::test]
+async fn bug80b_double_pairing_binds_the_right_rows() {
+    let a = hub().await;
+    let b = hub().await;
+    // A accepts (secret S1) AND dials (paste B's S2); B accepts (S2) AND
+    // dials (paste A's S1) - the shape a cautious user pairs both ways.
+    let (_, s1) = pi_hub_server::peers::create_peer(&a.st.pool, 1, "b1", "accept", None, None)
+        .await
+        .unwrap();
+    let (_, s2) = pi_hub_server::peers::create_peer(&b.st.pool, 1, "a1", "accept", None, None)
+        .await
+        .unwrap();
+    pi_hub_server::peers::create_peer(&a.st.pool, 1, "b2", "dial", Some(&b.base), Some(&s2))
+        .await
+        .unwrap();
+    pi_hub_server::peers::create_peer(&b.st.pool, 1, "a2", "dial", Some(&a.base), Some(&s1))
+        .await
+        .unwrap();
+    // let the pair settle (one link wins; the loser flaps on backoff, which
+    // is honest: the user's double pairing is a config mistake, visible in
+    // peer state - but it must not duplicate bindings or wedge anything)
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    async fn rows(h: &Hub) -> Vec<(String, Option<String>)> {
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT label, hub_id FROM peers ORDER BY id",
+        )
+        .fetch_all(&h.st.pool)
+        .await
+        .unwrap()
+    }
+    let ra = rows(&a).await;
+    let rb = rows(&b).await;
+    let bound_a: Vec<&String> = ra.iter().filter_map(|(_, h)| h.as_ref()).collect();
+    let bound_b: Vec<&String> = rb.iter().filter_map(|(_, h)| h.as_ref()).collect();
+    assert_eq!(bound_a.len(), 1, "A must hold exactly one binding: {ra:?}");
+    assert_eq!(bound_b.len(), 1, "B must hold exactly one binding: {rb:?}");
+    assert_eq!(bound_a[0], &b.st.hub_id, "A must bind B's id, never its own");
+    assert_eq!(bound_b[0], &a.st.hub_id, "B must bind A's id, never its own");
+    // and neither hub is wedged by the refused link
+    assert_eq!(req(&a.base, "GET", "/readyz", None, None).await.0, 200);
+    assert_eq!(req(&b.base, "GET", "/readyz", None, None).await.0, 200);
+}
+
 /// Honesty rule: when the link is not up, replicas report unreachable so
 /// the browser can gray them out instead of promising live control.
 #[tokio::test]

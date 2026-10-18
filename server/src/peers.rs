@@ -594,6 +594,24 @@ pub async fn run_link(st: AppState, mut peer: PeerRow, skt: Skt) {
                             alive = false;
                             break;
                         }
+                        // one link per remote hub (plan rule 4): pairing the
+                        // same two hubs in BOTH directions would otherwise
+                        // run two links replicating the same rows, and the
+                        // UNIQUE(hub_id) bind makes the loser a zombie row
+                        let dup: Option<String> = sqlx::query_scalar(
+                            "SELECT id FROM peers WHERE hub_id = ?1 AND id <> ?2",
+                        )
+                        .bind(theirs)
+                        .bind(&peer.id)
+                        .fetch_optional(&st.pool)
+                        .await
+                        .unwrap_or(None);
+                        if dup.is_some() {
+                            tracing::warn!(hub_id = theirs,
+                                "hub already linked on another row; refusing second link");
+                            alive = false;
+                            break;
+                        }
                         match peer.hub_id.as_deref() {
                             None => {
                                 let _ = sqlx::query("UPDATE peers SET hub_id = ?1 WHERE id = ?2")

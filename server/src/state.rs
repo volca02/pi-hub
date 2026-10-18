@@ -51,6 +51,19 @@ impl AppState {
         let (ptx, _prx) = tokio::sync::broadcast::channel::<String>(1024);
         drop(_prx);
         let hub_id = crate::db::hub_id(&pool).await?;
+        // Boot sweep: live links do not survive a restart, so stale 'up'
+        // rows must not 409 the peer's reconnect at the door (same lesson
+        // as presence: state about a connection lives with the connection).
+        let swept: u64 = sqlx::query(
+            "UPDATE peers SET state = 'down' WHERE state IN ('up','connecting')",
+        )
+        .execute(&pool)
+        .await
+        .map(|r| r.rows_affected())
+        .unwrap_or(0);
+        if swept > 0 {
+            tracing::info!(swept, "stale peer link states reset at boot");
+        }
         // Browser subscribers attach on demand; the dummy receiver is dropped.
         drop(_rx);
         Ok(Self {
