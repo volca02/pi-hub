@@ -151,6 +151,8 @@ export interface OutboxEvent {
 
 /** Per-event session upsert metadata (contract "session" field on event frames). */
 export interface SessionMetaFrame {
+  /** pi's previousSessionFile on resume/fork: the file this conversation continues. */
+  continued_from_path?: string;
   native_id: string;
   path?: string;
   name?: string;

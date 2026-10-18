@@ -439,13 +439,13 @@ pub async fn ingest_event(
         // bug50 wedge began with exactly that payload.
         let stamp = payload.get("stamp");
         if stamp.is_none() {
-            crate::gauge::set_gauge(pool, &session_id, "busy", Some(&now_ms().into()), &payload).await;
+            crate::gauge::set_gauge(pool, &session_id, "busy", Some(&now_ms().into()), &payload, Some(runtime_id)).await;
         } else {
-            crate::gauge::set_gauge(pool, &session_id, "busy", Some(stamp.unwrap()), &payload).await;
+            crate::gauge::set_gauge(pool, &session_id, "busy", Some(stamp.unwrap()), &payload, Some(runtime_id)).await;
         }
     }
     if kind == "agent.queue" {
-        save_queue_gauge(pool, &session_id, &payload).await;
+        save_queue_gauge(pool, &session_id, &payload, runtime_id).await;
     }
 
     let out = cursor::ingest(&CursorInput::new(base, frame.seq, gap_from, has_gap, &above));
@@ -936,8 +936,8 @@ pub async fn auto_archive(pool: &SqlitePool, days: i64) {
 /// emitting process predates the mirror. Readers only see it while busy -
 /// pi drains its queue while settling, so queued text on an idle session is
 /// stale by definition.
-async fn save_queue_gauge(pool: &SqlitePool, session_id: &str, payload: &Value) {
-    crate::gauge::set_gauge(pool, session_id, "queue", payload.get("stamp"), payload).await;
+async fn save_queue_gauge(pool: &SqlitePool, session_id: &str, payload: &Value, runtime_id: &str) {
+    crate::gauge::set_gauge(pool, session_id, "queue", payload.get("stamp"), payload, Some(runtime_id)).await;
 }
 
 /// v3: exactly one agent.queue row survives per session - the newest stamp,
@@ -1085,12 +1085,12 @@ pub async fn ingest_event_chain(
         // Chain-replayed presence must carry its original stamp: replayed
         // entries without one stay inert rather than outranking live state.
         if let Some(stamp) = payload.get("stamp") {
-            crate::gauge::set_gauge(pool, &session_id, "busy", Some(stamp), &payload).await;
+            crate::gauge::set_gauge(pool, &session_id, "busy", Some(stamp), &payload, Some(runtime_id)).await;
         }
     }
 
     if kind == "agent.queue" {
-        save_queue_gauge(pool, &session_id, &payload).await;
+        save_queue_gauge(pool, &session_id, &payload, runtime_id).await;
     }
 
     let message_id = payload.get("message_id").and_then(|v| v.as_str()).map(String::from);
@@ -1628,4 +1628,42 @@ mod archive_tests {
         assert_eq!(archived("ss_new").await, 0);
         assert_eq!(archived("ss_busy").await, 0);
     }
+}
+
+/// v3: adopt a resume predecessor named by its session file (pi reports it at
+/// session_start). Runs at HELLO, before any events flow, so the superseded
+/// row leaves the live list the moment the resumed session appears - the
+/// entry-id detector in chain.rs remains the safety net for bundles that
+/// never learned to report the path. Idempotent and conservative: never
+/// overwrites an existing link, never adopts an unknown path.
+pub async fn adopt_predecessor(
+    pool: &SqlitePool,
+    installation_id: &str,
+    child_session_id: &str,
+    previous_path: &str,
+) -> Option<String> {
+    let parent: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM sessions
+          WHERE installation_id = ?1 AND id <> ?2 AND native_path = ?3
+          ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(installation_id)
+    .bind(child_session_id)
+    .bind(previous_path)
+    .fetch_optional(pool)
+    .await
+    .ok()?;
+    let pid = parent?;
+    let _ = sqlx::query("UPDATE sessions SET archived = 1, updated_at = ?2 WHERE id = ?1")
+        .bind(&pid)
+        .bind(crate::db::now_ts())
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE sessions SET continued_from = ?2 WHERE id = ?1 AND continued_from IS NULL")
+        .bind(child_session_id)
+        .bind(&pid)
+        .execute(pool)
+        .await;
+    tracing::info!(child = child_session_id, continued_from = %pid, "resume adopted predecessor at hello");
+    Some(pid)
 }

@@ -257,6 +257,31 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
                     .await
                     .ok();
                     crate::http::broadcast_session(&st, &sid).await;
+                    // v3: a resume names its predecessor's file - fold the
+                    // superseded row out of the live list immediately, not
+                    // only once chain events prove the overlap.
+                    if let Some(prev) = as_.continued_from_path.as_deref().filter(|p| !p.is_empty()) {
+                        if let Some(pid) =
+                            crate::events::adopt_predecessor(&st.pool, &installation_id, &sid, prev).await
+                        {
+                            crate::http::broadcast_session(&st, &pid).await;
+                        }
+                    }
+                    // v3: presence follows the session. Whatever this runtime
+                    // marked busy for OTHER sessions died the moment pi
+                    // switched away - no "generating" ghosts on abandoned rows.
+                    let retired =
+                        crate::gauge::retire_runtime_presence(&st.pool, &installation_id, &runtime_id, Some(&native)).await;
+                    for (gsid, gnative) in retired {
+                        let _ = crate::events::set_session_active(
+                            &st.pool,
+                            &installation_id,
+                            &gnative,
+                            None,
+                        )
+                        .await;
+                        crate::http::broadcast_session(&st, &gsid).await;
+                    }
                 }
                 Err(e) => tracing::warn!(error = %e, "hello active session upsert failed"),
             }
@@ -512,7 +537,7 @@ async fn handle_text(
             let key = g["key"].as_str().unwrap_or("");
             let stamp = g.get("stamp");
             let payload = g.get("payload").cloned().unwrap_or_else(|| Value::Object(Default::default()));
-            if crate::gauge::set_gauge(&st.pool, &sid, key, stamp, &payload).await {
+            if crate::gauge::set_gauge(&st.pool, &sid, key, stamp, &payload, Some(&runtime_id)).await {
                 // Same browser effect presence had: summary broadcast feeds
                 // the busy badge and the attention edge detector.
                 crate::http::broadcast_session(st, &sid).await;
@@ -851,10 +876,18 @@ async fn finish(
         if ghosts > 0 {
             tracing::info!(runtime_id, ghosts, "removed empty session registrations");
         }
+        // v3: the sweep is driven by whoever PUBLISHED presence, not by the
+        // session's active link - headless runs (pi -p) set busy without ever
+        // claiming the field, and their presence must still die here.
         let sessions: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, native_id FROM sessions WHERE active_runtime_id = ?1",
+            "SELECT id, native_id FROM sessions WHERE active_runtime_id = ?1
+             UNION SELECT s.id, s.native_id FROM gauges g
+               JOIN sessions s ON s.id = g.session_id
+              WHERE g.runtime_id = ?1 AND g.class = 'presence'
+                AND s.installation_id = ?2",
         )
         .bind(runtime_id)
+        .bind(&key.installation_id)
         .fetch_all(&st.pool)
         .await
         .unwrap_or_default();

@@ -219,9 +219,9 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
 
   pi.on(
     "session_start",
-    safe("session_start", (_event, ctx) => {
+    safe("session_start", (event, ctx) => {
       index.clear();
-      lc.onSessionStart(pi, ctx);
+      lc.onSessionStart(pi, ctx, event);
       lc.bindSessionManager(ctx.sessionManager, ctx.model?.id, ctx.thinkingLevel);
     }),
   );

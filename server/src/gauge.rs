@@ -17,7 +17,14 @@ pub fn known_key(key: &str) -> bool {
 /// `stamp` arriving non-numeric is REJECTED, not defaulted: the bug50 wedge
 /// began with exactly that input. Absent stamps may be defaulted by the
 /// caller (live receive time), which is distinct from garbage.
-pub async fn set_gauge(pool: &SqlitePool, session_id: &str, key: &str, stamp: Option<&Value>, payload: &Value) -> bool {
+pub async fn set_gauge(
+    pool: &SqlitePool,
+    session_id: &str,
+    key: &str,
+    stamp: Option<&Value>,
+    payload: &Value,
+    runtime_id: Option<&str>,
+) -> bool {
     let stamp = match stamp.map(|v| v.as_i64()) {
         Some(Some(s)) => s,
         Some(None) => {
@@ -33,10 +40,10 @@ pub async fn set_gauge(pool: &SqlitePool, session_id: &str, key: &str, stamp: Op
     let class = if key == "busy" { "presence" } else { "state" };
     let value = payload.to_string();
     let r = sqlx::query(
-        "INSERT INTO gauges(session_id, key, class, stamp, value)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO gauges(session_id, key, class, stamp, value, runtime_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(session_id, key) DO UPDATE
-           SET stamp = excluded.stamp, value = excluded.value,
+           SET stamp = excluded.stamp, value = excluded.value, runtime_id = excluded.runtime_id,
                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
          WHERE excluded.stamp >= gauges.stamp",
     )
@@ -45,6 +52,7 @@ pub async fn set_gauge(pool: &SqlitePool, session_id: &str, key: &str, stamp: Op
     .bind(class)
     .bind(stamp)
     .bind(&value)
+    .bind(runtime_id)
     .execute(pool)
     .await;
     let applied = r.map(|r| r.rows_affected() > 0).unwrap_or(false);
@@ -110,4 +118,37 @@ pub async fn snapshot(pool: &SqlitePool, session_id: &str) -> Vec<Value> {
                 .map(|payload| json!({"key": key, "stamp": stamp, "payload": payload}))
         })
         .collect()
+}
+
+/// Presence published by `runtime_id` for every session except `keep_native`
+/// (the runtime's now-active session). pi's /resume and /new abandon a session
+/// mid-generation; the abandoned row's busy gauge must not live on as a
+/// "generating" ghost. Returns the retired (session_id, native_id) pairs so
+/// the caller can broadcast.
+pub async fn retire_runtime_presence(
+    pool: &SqlitePool,
+    installation_id: &str,
+    runtime_id: &str,
+    keep_native: Option<&str>,
+) -> Vec<(String, String)> {
+    let rows: Vec<(String, String)> = match sqlx::query_as(
+        "SELECT DISTINCT g.session_id, s.native_id FROM gauges g
+           JOIN sessions s ON s.id = g.session_id
+          WHERE g.runtime_id = ?1 AND g.class = 'presence'
+            AND s.installation_id = ?3
+            AND s.native_id <> COALESCE(?2, '')",
+    )
+    .bind(runtime_id)
+    .bind(keep_native)
+    .bind(installation_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    for (sid, _) in &rows {
+        clear_presence(pool, sid).await;
+    }
+    rows
 }

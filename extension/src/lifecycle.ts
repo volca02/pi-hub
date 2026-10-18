@@ -84,6 +84,7 @@ export class Lifecycle {
    * Refreshed on EVERY event/command; used only immediately, gen-guarded and
    * inside try/catch. Never used from timers or socket callbacks. */
   private currentCtx: ExtensionContextT | null = null;
+  private continuedFromPath?: string;
   private session: PlainSession | null = null;
   private sessionManagerRef: { getBranch: (fromId?: string) => SessionEntryT[] } | null = null;
   private busy = false;
@@ -142,8 +143,14 @@ export class Lifecycle {
   private sessionLive = false;
 
   /** session_start: bump generation, capture plain snapshots, start worker async. */
-  onSessionStart(pi: ExtensionAPIT, ctx: ExtensionContextT): void {
+  onSessionStart(pi: ExtensionAPIT, ctx: ExtensionContextT, event?: SessionStartEventT): void {
     this.teardown("session_start replacement");
+    // A resume/fork names the file it continues; the hello that follows lets
+    // the hub fold the predecessor row out of the live list immediately.
+    this.continuedFromPath =
+      event && (event.reason === "resume" || event.reason === "fork")
+        ? event.previousSessionFile
+        : undefined;
     this.sessionLive = true;
     this.gen++;
     this.lastUnackedSent = 0;
@@ -791,6 +798,7 @@ export class Lifecycle {
   private activeSessionFrame(): SessionMetaFrame | null {
     if (!this.session || !this.session.native_id) return null;
     const f: SessionMetaFrame = {
+      ...(this.continuedFromPath ? { continued_from_path: this.continuedFromPath } : {}),
       native_id: this.session.native_id,
       path: this.session.path,
       name: this.session.name,

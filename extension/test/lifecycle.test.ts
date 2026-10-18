@@ -242,3 +242,24 @@ test("lazy startup: subagent sessions boot pi-hub without session_start", () => 
   handlers.get("session_shutdown")!({}, fakeCtx("sess_lazy"));
   expect(lc.hasSession).toBe(false);
 });
+
+test("resume/fork session_start records the predecessor file into the hello session frame", () => {
+  const status = new StatusStore(0);
+  const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0, extVersion: "bundle test" });
+  const { pi } = fakePi();
+
+  lc.onSessionStart(pi, fakeCtx("sess_new"), {
+    type: "session_start", reason: "resume", previousSessionFile: "/s/old.jsonl",
+  } as never);
+  const frame = (lc as unknown as { activeSessionFrame(): Record<string, unknown> | null })
+    .activeSessionFrame();
+  expect(frame?.continued_from_path).toBe("/s/old.jsonl");
+
+  // A plain /new carries no predecessor - and must not inherit a stale one.
+  lc.onSessionStart(pi, fakeCtx("sess_new2"), {
+    type: "session_start", reason: "new",
+  } as never);
+  const again = (lc as unknown as { activeSessionFrame(): Record<string, unknown> | null })
+    .activeSessionFrame();
+  expect(again?.continued_from_path).toBeUndefined();
+});

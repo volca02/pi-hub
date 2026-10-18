@@ -20,6 +20,7 @@ struct Fix {
     sid: String,
     st: pi_hub_server::AppState,
     db: std::path::PathBuf,
+    token: String,
 }
 
 async fn fixture(rt: &str, native: &str) -> Fix {
@@ -54,7 +55,7 @@ async fn fixture(rt: &str, native: &str) -> Fix {
     hello_ok(&mut ws, rt, native).await;
     let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&root), None).await;
     let sid = sess["sessions"][0]["id"].as_str().unwrap().to_string();
-    Fix { base, root, ws, sid, st, db }
+    Fix { base, root, ws, sid, st, db, token: tok["token"].as_str().unwrap().to_string() }
 }
 
 fn uuidish() -> u64 {
@@ -418,4 +419,132 @@ async fn bug55_large_args_stay_valid_json() {
         .cloned()
         .expect("tool.start must be stored");
     assert!(tool["payload"]["args"].is_object(), "args stay structured: {:?}", &tool["payload"]["args"]);
+}
+
+// ---------------------------------------------------------------------------
+// resume & session-switch presence (ledger #77)
+// ---------------------------------------------------------------------------
+
+async fn hello2(ws: &mut Ws, runtime_id: &str, active: Value) {
+    ws.send(Message::Text(
+        json!({
+            "v":1,"type":"hello","runtime_id":runtime_id,"machine_name":"box","pi_version":"t",
+            "extension_version":"t","capabilities":["prompt","interrupt"],"last_seq":0,
+            "active_session":active
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    for _ in 0..15 {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "hello.ok" {
+                    return;
+                }
+            }
+            _ => break,
+        }
+    }
+    panic!("no hello.ok");
+}
+
+async fn busy_of(f: &Fix, native: &str) -> Option<i64> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT busy FROM sessions WHERE native_id = ?1")
+        .bind(native)
+        .fetch_optional(&f.st.pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+#[tokio::test]
+async fn bug_resume_switch_retires_busy_ghost() {
+    // /resume in a live pi restarts the worker with the SAME runtime id and a
+    // new active session. The abandoned session's busy must retire at that
+    // hello - a "generating" badge on a session pi left mid-turn is a lie.
+    let mut f = fixture("rt_sw", "nat_old").await;
+    send_state(&mut f.ws, "rt_sw", "nat_old", 1, json!({"busy":true,"stamp":50})).await;
+    assert!(wait_busy(&f, true).await);
+
+    let mut ws2 = agent_ws(&f.base, &f.token).await;
+    hello2(&mut ws2, "rt_sw", json!({"native_id":"nat_new","name":"n","cwd":"/w"})).await;
+
+    for _ in 0..40 {
+        if busy_of(&f, "nat_old").await == Some(0) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("switching sessions must retire the old session's busy gauge");
+}
+
+#[tokio::test]
+async fn bug_resume_folds_predecessor_at_hello() {
+    // A resume hello that names its predecessor's file must archive it and
+    // link the child - before any events flow, so the superseded row leaves
+    // the live list the same moment the resumed session appears.
+    let mut f = fixture("rt_p", "nat_p").await;
+    sqlx::query("UPDATE sessions SET native_path = '/s/p.jsonl' WHERE id = ?1")
+        .bind(&f.sid)
+        .execute(&f.st.pool)
+        .await
+        .unwrap();
+
+    let mut ws2 = agent_ws(&f.base, &f.token).await;
+    hello2(
+        &mut ws2,
+        "rt_c",
+        json!({"native_id":"nat_c","name":"n","cwd":"/w",
+               "path":"/s/c.jsonl","continued_from_path":"/s/p.jsonl"}),
+    )
+    .await;
+
+    for _ in 0..40 {
+        let archived: Option<i64> = sqlx::query_scalar(
+            "SELECT archived FROM sessions WHERE native_id = 'nat_p'",
+        )
+        .fetch_optional(&f.st.pool)
+        .await
+        .unwrap_or(None);
+        let linked: Option<i64> = sqlx::query_scalar(
+            "SELECT continued_from IS NOT NULL FROM sessions WHERE native_id = 'nat_c'",
+        )
+        .fetch_optional(&f.st.pool)
+        .await
+        .unwrap_or(None);
+        if archived == Some(1) && linked == Some(1) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let dump: Vec<(String, Option<String>, i64, Option<String>)> = sqlx::query_as(
+        "SELECT native_id, native_path, archived, continued_from FROM sessions",
+    )
+    .fetch_all(&f.st.pool)
+    .await
+    .unwrap();
+    panic!("resume must archive predecessor and link child; db: {dump:?}");
+}
+
+#[tokio::test]
+async fn bug_detach_clears_unclaimed_headless_presence() {
+    // pi -p publishes busy without ever claiming active_runtime_id; presence
+    // must still die at detach. The sweep is publisher-driven, not link-driven.
+    let mut f = fixture("rt_h", "nat_h").await;
+    send_state(&mut f.ws, "rt_h", "nat_h", 1, json!({"busy":true,"stamp":70})).await;
+    assert!(wait_busy(&f, true).await);
+    sqlx::query("UPDATE sessions SET active_runtime_id = NULL WHERE id = ?1")
+        .bind(&f.sid)
+        .execute(&f.st.pool)
+        .await
+        .unwrap();
+    f.ws.close(None).await.unwrap();
+    assert!(
+        wait_busy(&f, false).await,
+        "detach must clear presence even without the active-runtime link"
+    );
 }

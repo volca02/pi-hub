@@ -92,6 +92,17 @@ or below the live stamp survive alone (a gauge leaves no sediment trail).
 `agent.state`/`agent.queue` event frames still work and enter the same
 engine; new bundles should prefer gauge frames (no event row is written).
 
+**Resume continuation (hello).** On `/resume` and `/fork`, pi's `session_start`
+carries `previousSessionFile`; the next hello's `active_session` repeats it as
+`continued_from_path`. The server then archives the predecessor row (same
+installation, `native_path` equal) and records `continued_from` on the child -
+one live sidebar item per conversation from the first instant, not only once
+chain entry-ids prove the overlap. Chain adoption remains the fallback.
+**Presence follows the session:** every hello retires this runtime's busy
+gauges for sessions other than the now-active one, and detach clears by the
+runtime recorded on the gauge row (publisher-scoped, installation-scoped), so
+abandoned or unclaimed sessions cannot freeze as "generating".
+
 Event kinds (in `event.kind`), class in parens:
 - `message.start` (intermediate) `{message_id, role:"user"|"assistant"}`
 - `message.delta` (intermediate) `{message_id, block:"text"|"thinking", text}` — coalesced pieces may contain `\n`-joined fragments

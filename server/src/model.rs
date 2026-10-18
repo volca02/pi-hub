@@ -202,6 +202,10 @@ pub struct CommandOut {
 pub struct ActiveSessionIn {
     #[serde(default)]
     pub native_id: Option<String>,
+    /// pi's session_start previousSessionFile on resume/fork: the file of the
+    /// conversation this session continues, when there is one.
+    #[serde(default)]
+    pub continued_from_path: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
