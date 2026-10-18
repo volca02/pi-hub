@@ -286,7 +286,9 @@ export default function Composer({
       void post(
         "prompt",
         {
-          text: expandPastes(body, pastes.current),
+          // expand, then shed any whitespace padding (edge trim only -
+          // spaces the user wrote around a mid-text token are theirs)
+          text: expandPastes(body, pastes.current).trim(),
           // intent is only meaningful while generating; omit otherwise
           ...(session.busy && busyMode === "steer" ? { deliver_as: "steer" } : {}),
         },
@@ -307,19 +309,27 @@ export default function Composer({
     e.preventDefault();
     const el = areaRef.current;
     const token = pasteToken(pastes.current, incoming);
+    // real spaces around the token: the pill must not glue itself to
+    // whatever is typed next, and only content can create that margin.
+    // The send path trims padding whitespace off the expanded message
+    const insert = ((ch: string | undefined) => (ch && !/\s/.test(ch) ? " " : ""))(
+      el?.value.slice(Math.max(0, (el?.selectionStart ?? el?.value.length) - 1), (el?.selectionStart ?? el?.value.length)),
+    ) + token + " ";
     if (!el) {
-      setText((t) => t + token);
+      setText((t) => t + insert);
       return;
     }
+    const caretAt = el.selectionStart ?? el.value.length;
     const before = el.value;
     // execCommand keeps the browser undo stack intact for token inserts;
     // where it is gone, splice manually at the caret
     el.focus();
-    document.execCommand("insertText", false, token);
+    document.execCommand("insertText", false, insert);
     if (el.value === before) {
-      const at = el.selectionStart ?? before.length;
-      setText(before.slice(0, at) + token + before.slice(el.selectionEnd ?? at));
-      requestAnimationFrame(() => el.setSelectionRange(at + token.length, at + token.length));
+      setText(before.slice(0, caretAt) + insert + before.slice(el.selectionEnd ?? caretAt));
+      requestAnimationFrame(() => el.setSelectionRange(caretAt + insert.length, caretAt + insert.length));
+    } else {
+      requestAnimationFrame(() => el.setSelectionRange(caretAt + insert.length, caretAt + insert.length));
     }
   }, []);
 
