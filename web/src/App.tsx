@@ -144,6 +144,9 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
           {nav}
         </nav>
         <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
+          <span className="mono text-[9px] text-zinc-400 dark:text-zinc-600" title="web build (git commit); if this is not the latest deploy, the tab was not really reloaded">
+            {__BUILD__}
+          </span>
           <Badge tone={wsConnected ? "green" : "amber"}>
             <Dot live={wsConnected} />
             {/* words always visible: a phone must show *why* the dot changed */}
