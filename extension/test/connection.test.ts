@@ -87,6 +87,7 @@ interface HarnessOpts {
   buffer?: OutboxRecord[];
   buildSnapshot?: (reason: "gap" | "cold" | "resync", maxBytes: number) => Promise<unknown | null>;
   enqueueSnapshot?: (payload: unknown) => void;
+  extVersion?: string;
 }
 
 function harness(opts: HarnessOpts = {}): Harness {
@@ -113,6 +114,7 @@ function harness(opts: HarnessOpts = {}): Harness {
     currentGen: opts.currentGen ?? (() => gen),
     machineName: "testbox",
     piVersion: "1.0.3",
+    extVersion: opts.extVersion ?? "bundle test",
     capabilities: ["prompt", "interrupt", "compact", "set_thinking"],
     getActiveSession: () => ({ native_id: "sess_1", cwd: "/tmp" }),
     isBusy: () => false,
@@ -471,6 +473,7 @@ test("same-size ascii frame is within budget and goes out", async () => {
   expect(evFrames.length).toBe(1);
 });
 
+// regression: bug39 - socket recovery after phone sleep/flaps
 test("a replaced socket's late close cannot start a reconnect war", async () => {
   const h = harness();
   handshake(h);
@@ -504,6 +507,7 @@ test("scheduleReconnect is idempotent (one pending attempt max)", () => {
   expect(h.sockets.length).toBe(2);
 });
 
+// regression: bug71 - auth transport negotiation (subprotocol echo, header fallback)
 test("auth transport: subprotocol offered first, header-only fallback after repeated silent failures", () => {
   const h = harness();
   h.worker.start();
@@ -532,4 +536,12 @@ test("auth transport: a successful open keeps the subprotocol offered", () => {
   h.clock.advance(3_000);
   const last = h.optsSeen[h.optsSeen.length - 1]!;
   expect(last.protocols).toEqual(["pi-hub-auth.phub_test"]);
+});
+
+test("hello reports the runtime-computed bundle version, never a module constant [#76]", () => {
+  const h = harness({ extVersion: "bundle deadbeefcafe" });
+  h.worker.start();
+  h.socket().fireOpen();
+  const hello = h.sent()[0]!;
+  expect(hello.extension_version).toBe("bundle deadbeefcafe");
 });

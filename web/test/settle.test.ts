@@ -40,6 +40,7 @@ test("solo chain rows never delete items another chain row built", () => {
   expect(t.items.map((i) => i.kind).join(",")).toBe("message,tool");
 });
 
+/* regression: bug40 bug43 bug44 - reloaded tab must still show tool calls that live view streamed */
 test("reinit window (chain tool.end alone) still renders tools", () => {
   const t = buildTranscript([
     row(10, "message.end", { chain: true, message_id: "m1", role: "user", text: "hi" }),
@@ -95,6 +96,7 @@ test("legacy user.queued chips: render, consume on echo, suppressed by agent.que
   expect(t2.items.filter((i) => i.kind === "user.queued").length).toBe(0);
 });
 
+/* regression: bug79 - doubling of streamed rows after chain reinit */
 test("refetch trims streamed copies: live items at/below the window ceiling die, newer stay", () => {
   const streamed = [row(10, "message.end", { message_id: "m1", role: "assistant", text: "hi" }),
                     row(12, "message.end", { message_id: "m2", role: "assistant", text: "again" })];

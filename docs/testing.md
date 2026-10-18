@@ -62,3 +62,28 @@ out-of-band delivery against a busy runtime, heartbeat-expiry presence
 flipping to offline, login rate limiting, and concurrent-stream
 backpressure benchmarks. Manual checklist for those:
 `docs/pi-hub-spec.md` §16 remains the reference.
+
+## Regression discipline (how "progressively better" gets measured)
+
+Every incident gets a number in `docs/feedback-ledger.md`. Protocol/data
+lessons must then get a test that cites the number - `bugNN_*` test names or
+a `// regression: bugNN - …` line above the test. `scripts/ledger-coverage.mjs`
+reads the ledger, greps the suites for citations, and reports:
+
+- test counts per suite (server / extension / web)
+- coverage: how many numbered lessons have a named regression test
+- regressions: a suite shrinking below the blessed floor, or coverage
+  dropping, exit non-zero
+
+Run it after working on anything, and `--bless` when the numbers legitimately
+grew (commit the new `scripts/.test-baseline.json`). It deliberately does not
+demand 100%: UX/visual lessons (a palette, a pill, a button label) are not
+unit-test material, and a fake-green metric is worse than an honest low one.
+The bar is: **the same class of bug never arrives twice without a test
+waiting for it.**
+
+Suites and commands: `cd server && cargo test` (lib + acl + e2e + sync_v3 +
+federation when it lands), `cd extension && bun test && npx tsc --noEmit`
+(**both** - bun strips types without checking them; typecheck found two real
+errors that tests could not see), `cd web && bun test test/ && npm run build`
+(web typecheck is inside the build).

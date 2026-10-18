@@ -72,6 +72,7 @@ test("missing current session rejects every command (never switch to satisfy)", 
   expect(d.validate(frame(), { ...vctx, nativeSessionId: "" }).ok).toBe(false);
 });
 
+// regression: bug60 - steering a generating session from the hub
 test("busy prompts honor deliver_as: steer injects, absent queues behind", async () => {
   const sent: Array<{ text: string; opts: unknown }> = [];
   const executor = (busy: boolean) =>

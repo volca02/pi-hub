@@ -212,6 +212,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    // regression: bug69 - online VACUUM INTO snapshots reopen and prune to N
     async fn snapshot_backup_copies_live_data_and_prunes_old_files() {
         let dir = std::env::temp_dir().join(format!("pihub-bkp-{}", new_id("")));
         let cfg_url = format!("sqlite://{}/hub.db?mode=rwc", dir.display());

@@ -30,7 +30,7 @@ import type {
   SessionMetaFrame,
 } from "./protocol.ts";
 import { StatusStore } from "./status.ts";
-import type { ExtensionAPIT, ExtensionContextT, SessionEntryT } from "./pi-shim.js";
+import type { ExtensionAPIT, ExtensionContextT, SessionEntryT, SessionStartEventT } from "./pi-shim.js";
 
 export interface PlainSession {
   native_id: string;

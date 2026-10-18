@@ -52,6 +52,7 @@ test("up to date: no writes, version echoed", async () => {
   expect(out.status).toBe("up-to-date");
 });
 
+// regression: bug38 - self-update adoption
 test("drift: whole bundle is adopted atomically per file", async () => {
   const server = new Map([["index.ts", "A2"], ["lifecycle.ts", "B"]]);
   const version = bundleDigest(new Map([...server].map(([k, v]) => [k, bytes(v)])));
@@ -62,6 +63,7 @@ test("drift: whole bundle is adopted atomically per file", async () => {
   expect(fs.readFileSync(path.join(dir, "index.ts"), "utf8")).toBe("A2");
 });
 
+// regression: bug71 - digest pinning is the MITM gate (installer shares the recipe)
 test("tampered bundle (digest mismatch) changes nothing on disk", async () => {
   const server = new Map([["index.ts", "EVIL"]]);
   const dir = tmpInstall({ "index.ts": "SAFE" });

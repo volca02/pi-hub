@@ -353,6 +353,7 @@ async fn foreign_agent_cannot_report_command_status() {
 }
 
 #[tokio::test]
+/* regression: bug46 bug49 - subagent rows visible as children, prompts refused, interrupt allowed */
 async fn subagent_sessions_refuse_prompts_but_allow_interrupt() {
     let base = spawn().await;
     let (s, _, _c) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
@@ -496,6 +497,7 @@ async fn queue_gauge_survives_for_cold_readers() {
 }
 
 #[tokio::test]
+// regression: bug68 - transcript search indexes live events, tenants stay sealed
 async fn fts_search_indexes_live_events_and_honors_tenants() {
     let base = spawn().await;
     let (s, _, _) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
