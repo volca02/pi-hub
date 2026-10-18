@@ -32,6 +32,34 @@ use crate::state::AppState;
 // push.ack     {native_id, tip|null, applied, error?}
 // heartbeat/.ok {ts}
 
+/// Server-to-server chunk ceiling. The 64KB tungstenite default (and the
+/// per-event max_event_bytes, which guards CLIENT frames) are both wrong
+/// here: these frames are our own 400-entry chain chunks. Both directions
+/// must agree; keep one constant, one number.
+pub const PEER_MAX_FRAME: usize = 8 * 1024 * 1024;
+
+/// Split chain entries so no serialized push frame can approach the
+/// ceiling above (tool.end payloads with big outputs vary wildly in size;
+/// counting entries would let a few blow the frame).
+fn chunk_by_bytes(entries: Vec<Value>, max_bytes: usize) -> Vec<Vec<Value>> {
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut cur: Vec<Value> = Vec::new();
+    let mut len = 2usize; // "[]"
+    for e in entries {
+        let el = serde_json::to_string(&e).map(|s| s.len()).unwrap_or(0) + 1;
+        if len + el > max_bytes && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            len = 2;
+        }
+        len += el;
+        cur.push(e);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn frame(kind: &str, payload: Value) -> Value {
     let mut m = serde_json::Map::new();
     m.insert("v".into(), json!(1));
@@ -484,7 +512,7 @@ async fn apply_wants(st: &AppState, wants: &[Value], out: &tokio::sync::mpsc::Un
         if entries.is_empty() && base.is_some() {
             continue;
         }
-        for chunk in entries.chunks(400) {
+        for chunk in chunk_by_bytes(entries, PEER_MAX_FRAME / 2) {
             let f = frame(
                 "push",
                 json!({"native_id": native, "base": base, "entries": chunk}),
@@ -773,7 +801,7 @@ async fn dial_loop(st: AppState, snapshot: PeerRow) {
             return;
         };
         set_state(&st.pool, &peer.id, "connecting").await;
-        match connect(&ws_url(&endpoint), &secret).await {
+        match connect(&ws_url(&endpoint), &secret, PEER_MAX_FRAME).await {
             Ok(ws) => {
                 let label = peer.label.clone();
                 tracing::info!(peer = %label, "peer link up");
@@ -823,9 +851,12 @@ fn ws_url(endpoint: &str) -> String {
 async fn connect(
     url: &str,
     secret: &str,
+    max_message_bytes: usize,
 ) -> Result<TtStream, Box<dyn std::error::Error + Send + Sync>> {
     let full = format!("{url}?auth={}", pct(secret));
-    let (ws, _) = tokio_tungstenite::connect_async(full).await?;
+    let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    cfg.max_message_size = Some(max_message_bytes);
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(&full, Some(cfg), false).await?;
     Ok(ws)
 }
 

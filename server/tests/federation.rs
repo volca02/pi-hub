@@ -297,6 +297,71 @@ async fn f_replicates_content_and_busy_is_lww() {
     panic!("fresh gauge never replicated");
 }
 
+/// bug80d: a push frame assembled from several legal client entries must
+/// cross the link. The tungstenite 64KB default closed the socket on every
+/// real-world bulk push (hundreds of entries per chunk) while every
+/// small-entry test stayed green. Individual client frames stay under
+/// max_event_bytes - it is the SERVER-assembled chunk that blew the limit.
+#[tokio::test]
+async fn bug80d_big_entries_cross_the_link() {
+    let a = hub().await;
+    let b = hub().await;
+    let tok = machine_token(&a).await;
+    let mut ws = agent_ws(&a.base, &tok).await;
+    hello_chain(&mut ws, "rtBig", "nBig").await;
+    // three entries, each a legal single client frame (~60KB < 64KB),
+    // chained; the hub will pack them into ONE ~180KB peer push frame
+    let mut parent: Option<String> = None;
+    for i in 0..3u8 {
+        let big = format!("{}y{}", i, "z".repeat(60_000));
+        let entry = format!("big{i}");
+        ws.send(Message::Text(
+            json!({
+                "v":1,"type":"chain.push","runtime_id":"rtBig","native_id":"nBig",
+                "base": parent,
+                "entries":[{
+                    "entry_id": entry, "parent_id": parent, "kind": "tool.end",
+                    "payload": {"toolCallId":format!("tc{i}"),"toolName":"bash",
+                                "args":{"command": big},
+                                "result":{"content":[{"type":"text","text":"ok"}], "isError": false}}
+                }]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let mut done = false;
+        for _ in 0..15 {
+            let Some(Ok(Message::Text(t))) = ws.next().await else { break };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == "chain.ack" {
+                assert_eq!(v["applied"].as_i64(), Some(1), "entry {i} must apply");
+                done = true;
+                break;
+            }
+            if v["type"] == "chain.reject" {
+                panic!("chain.reject: {v}");
+            }
+        }
+        assert!(done, "no ack for entry {i}");
+        parent = Some(entry);
+    }
+    pair(&a, &b).await;
+    let sess = replica(&b, "nBig", 30).await;
+    let sid = sess["id"].as_str().unwrap();
+    for _ in 0..60 {
+        let (s, ev) =
+            req(&b.base, "GET", &format!("/api/v1/sessions/{sid}/events"), None, Some(&b.root)).await;
+        assert_eq!(s, 200);
+        if ev.to_string().contains("0yzzz") {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    panic!("bulk push never replicated (peer frame-size class bug)");
+}
+
 /// Rule: replicas are invisible to the machine-agent path; upsert refuses them.
 #[tokio::test]
 async fn f_one_writer_guard_blocks_agent_writes() {

@@ -113,7 +113,12 @@ async fn h_ws_peer(
             json_resp(StatusCode::CONFLICT, &json!({"error": "peer_already_linked"}))
         }
         Some(p) => {
-            ws.on_upgrade(move |socket| crate::peers::run_link(st, p, crate::peers::Skt::Axum(socket)))
+            // peer frames are 400-entry chain chunks: megabytes, not the
+            // 64KB tungstenite default (which closed the link on every
+            // big-session push - found pairing real hubs, tests only ever
+            // pushed tiny entries)
+            ws.max_message_size(crate::peers::PEER_MAX_FRAME)
+                .on_upgrade(move |socket| crate::peers::run_link(st, p, crate::peers::Skt::Axum(socket)))
         }
     }
 }
