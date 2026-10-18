@@ -134,20 +134,43 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
   let gap = t.gap;
   const p = asObj(ev.payload);
 
-  // Chain row (docs/sync-diff-design.md): the durable entry replaces the
-  // streamed scratch rows it finalized. Their ids ride in `replaces`; tool
-  // items are NOT dropped - the chain tool.end merges into them in place and
-  // keeps the args/updates that only the live tool.start carried.
+  // Chain rows (docs/sync-diff-design.md): durable entries replace the
+  // streamed scratch rows they finalized - messages AND tools.
+  //
+  // A settle push fans out as ONE batched frame (every row carries the same
+  // `replaces` list, so rows must not be applied with independent purges -
+  // a later row would delete an item an earlier row in the same batch just
+  // rebuilt). Inside the batch the replaces list is stripped: message.end
+  // finalizes the streamed item in place (findMessage), tool.end merges into
+  // the live tool item (findTool: args/output/name all ride on the chain
+  // row) - so live views keep their exact order with zero flash.
+  const batch = ev.batch as EventRow[] | undefined;
+  if (batch && batch.length > 0) {
+    let out = items;
+    for (const b of batch) {
+      const plain = { ...b, payload: { ...(b.payload as object), replaces: undefined } } as EventRow;
+      out = applyEvent({ items: out, busy, gap }, plain).items;
+    }
+    return { items: out, busy, gap };
+  }
   if (p.chain === true && Array.isArray(p.replaces)) {
+    // Solo chain row (legacy fanout shape): purge superseded STREAMED items,
+    // but never items a chain row built - those are the replacement, not a
+    // casualty, even when a later row's replaces list names their ids.
     const kill = new Set((p.replaces as unknown[]).filter((x): x is string => typeof x === "string"));
+    const own = new Set([p.message_id, p.tool_call_id].filter((x): x is string => typeof x === "string"));
+    const durable = (it: TranscriptItem) => (it.events[0]?.payload as Record<string, unknown> | undefined)?.chain === true;
     if (kill.size > 0) {
       for (let i = items.length - 1; i >= 0; i--) {
         const it = items[i];
-        if (it.messageId && kill.has(it.messageId)) items.splice(i, 1);
+        if (durable(it)) continue;
+        const hit =
+          (it.messageId && kill.has(it.messageId) && it.messageId) ||
+          (it.toolCallId && kill.has(it.toolCallId) && it.toolCallId);
+        if (hit && !own.has(hit)) items.splice(i, 1);
       }
     }
   }
-
   switch (ev.kind) {
     case "message.start": {
       const mp = p as unknown as MessageStartPayload;

@@ -170,6 +170,11 @@ pub struct EventOut {
     pub class: String,
     pub payload: Value,
     pub created_at: String,
+    /// chain settle push: every row that landed in the same push. Browsers
+    /// apply the batch as a unit - the rows share one `replaces` list, so
+    /// independent purges would delete each other's rebuilt items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

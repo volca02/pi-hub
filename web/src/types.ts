@@ -72,6 +72,8 @@ export interface EventRow {
   class: EventClass;
   payload: Record<string, unknown>;
   created_at: string;
+  /** fanout: the chain rows that landed in the same push (applied as a unit) */
+  batch?: EventRow[];
 }
 
 export type CommandStatus =

@@ -5,26 +5,39 @@ import type { EventRow } from "../src/types";
 const row = (id: number, kind: string, payload: unknown): EventRow =>
   ({ id, session_id: "s", sequence: id, kind, class: "canonical", payload, created_at: "t" }) as EventRow;
 
-test("chain settle merge keeps tool items with args and updates", () => {
+test("batched settle merges in place: order preserved, chain data wins", () => {
+  const replaces = ["m1", "tc1"];
+  const batch = [
+    { ...row(7, "message.end", { chain: true, message_id: "m1", role: "assistant", text: "let me check done", thinking: "hmm", replaces }), id: 7 },
+    { ...row(8, "tool.end", { chain: true, tool_call_id: "tc1", name: "bash", args: "ls", output: "file1", replaces }), id: 8 },
+  ];
+  const t = buildTranscript([
+    row(1, "message.start", { message_id: "m1", role: "assistant" }),
+    row(2, "message.delta", { message_id: "m1", text: "let me check" }),
+    row(3, "tool.start", { tool_call_id: "tc1", name: "bash", args: "ls" }),
+    row(4, "tool.update", { tool_call_id: "tc1", text: "running" }),
+    row(5, "tool.end", { tool_call_id: "tc1", name: "bash", output: "file1" }),
+    row(6, "message.delta", { message_id: "m1", text: " done" }),
+    { ...row(9, "message.end", { chain: true, message_id: "m1", role: "assistant", text: "let me check done", thinking: "hmm", replaces }), batch },
+  ]);
+  // merged, not recreated: same order as streamed, thinking from the chain row
+  expect(t.items.map((i) => i.kind).join(",")).toBe("message,tool");
+  const [msg, tool] = t.items;
+  expect(msg.blocks?.some((b) => b.type === "thinking" && b.text === "hmm")).toBe(true);
+  expect(tool.args).toBe("ls");
+  expect(tool.updates?.length).toBe(1); // streamed progress survives the merge
+});
+
+test("solo chain rows never delete items another chain row built", () => {
+  const replaces = ["m1", "tc1"];
   const t = buildTranscript([
     row(1, "message.start", { message_id: "m1", role: "assistant" }),
     row(2, "tool.start", { tool_call_id: "tc1", name: "bash", args: "ls" }),
-    row(3, "tool.update", { tool_call_id: "tc1", text: "running" }),
-    row(4, "tool.end", { tool_call_id: "tc1", name: "bash", output: "file1" }),
-    row(5, "message.delta", { message_id: "m1", text: "done" }),
-    // settle: chain rows land, superseding the live message/tool scratch rows
-    row(6, "tool.end", { chain: true, tool_call_id: "tc1", name: "bash", output: "file1", args: "ls", replaces: ["tc1", "m1"] }),
-    row(7, "message.end", { chain: true, message_id: "m1", role: "assistant", text: "done", replaces: ["m1"] }),
-    row(8, "agent.state", { busy: false }),
-    row(9, "agent.queue", { digest: null, steering: [], follow_up: [], api: 1 }),
+    // legacy solo fanout: every row carries the full replaces list
+    row(3, "message.end", { chain: true, message_id: "m1", role: "assistant", text: "hi", replaces }),
+    row(4, "tool.end", { chain: true, tool_call_id: "tc1", name: "bash", args: "ls", output: "x", replaces }),
   ]);
-  const tools = t.items.filter((i) => i.kind === "tool");
-  expect(tools.length).toBe(1);
-  expect(tools[0].output).toBe("file1");
-  expect(tools[0].args).toBe("ls");
-  expect(tools[0].updates.length).toBe(1);
-  const msgs = t.items.filter((i) => i.kind === "message");
-  expect(msgs.length).toBe(1);
+  expect(t.items.map((i) => i.kind).join(",")).toBe("message,tool");
 });
 
 test("reinit window (chain tool.end alone) still renders tools", () => {

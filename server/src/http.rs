@@ -1192,6 +1192,7 @@ async fn load_events(
             class: r.class,
             payload: serde_json::from_str(&r.payload).unwrap_or(Value::Null),
             created_at: r.created_at,
+            batch: None,
         })
         .collect();
     Ok((out, has_more))

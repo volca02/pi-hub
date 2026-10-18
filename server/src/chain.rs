@@ -149,14 +149,15 @@ pub async fn apply_push(
     let mut last: Option<String> = tip.clone();
 
     if reinit {
-      // Supersede every row of the previous generation: all content rows
-      // (chain or live) and all live scratch except tool.start rows, whose
-      // args are not carried by chain entries. Ids of every superseded row
-      // ride the fanout so live browsers drop their streamed items.
+      // Supersede every row of the previous generation, including live
+      // tool.start rows: chain tool.end carries args itself, and an orphan
+      // start renders as a never-ending "running" stub pinned to the wrong
+      // place. Ids of every superseded row ride the fanout so live browsers
+      // drop their streamed items.
       let old: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT message_id, tool_call_id FROM session_events
           WHERE session_id = ?1 AND superseded = 0
-            AND (kind IN ('message.end','tool.end','session.compact','message.start')
+            AND (kind IN ('message.end','tool.end','session.compact','message.start','tool.start')
                  OR entry_id IS NOT NULL)",
       )
       .bind(session_id)
@@ -166,7 +167,7 @@ pub async fn apply_push(
       sqlx::query(
         "UPDATE session_events SET superseded = 1
           WHERE session_id = ?1 AND superseded = 0
-            AND (kind IN ('message.end','tool.end','session.compact','message.start')
+            AND (kind IN ('message.end','tool.end','session.compact','message.start','tool.start')
                  OR entry_id IS NOT NULL)",
       )
       .bind(session_id)
@@ -238,6 +239,8 @@ pub async fn apply_push(
     // use message ids absent from `replaced`, so in-flight output is
     // untouched. Worst case a just-ended live row is hidden a moment before
     // its chain twin lands - a visual no-op, self-healing by design.
+// tool.start is claimed too: chain tool.end carries args itself, and keeping the
+// live start would pin the card to the turn's head instead of the chain order.
     if !reinit && inserted > 0 {
       let old: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT message_id, tool_call_id FROM session_events
@@ -253,7 +256,7 @@ pub async fn apply_push(
         sqlx::query(
           "UPDATE session_events SET superseded = 1
             WHERE session_id = ?1 AND entry_id IS NULL AND superseded = 0
-              AND kind IN ('message.end','tool.end','session.compact')",
+              AND kind IN ('message.end','tool.end','session.compact','tool.start')",
         )
         .bind(session_id)
         .execute(&mut *tx)
@@ -298,14 +301,50 @@ pub async fn apply_push(
     tx.commit().await?;
 
     // Fan out the applied entries so live browsers replace their streamed
-    // scratch rows with the durable chain rows.
-    for (row_id, row_seq, kind, mut payload) in applied {
-        if !replaced.is_empty() {
-            if let Some(obj) = payload.as_object_mut() {
+    // scratch rows with the durable chain rows. A settle push goes as ONE
+    // batched frame: the rows share a single `replaces` list, and applying
+    // them one by one lets a later row delete an item an earlier row rebuilt
+    // (tools vanished straight out of live transcripts). Huge pushes (chain
+    // reinit) keep the per-row path - browsers rebuild those from the window.
+    const BATCH_FANOUT_MAX: usize = 64;
+    if !replaced.is_empty() {
+        for entry in applied.iter_mut() {
+            if let Some(obj) = entry.3.as_object_mut() {
                 obj.insert("replaces".into(), json!(replaced));
             }
         }
-        fanout_row(st, session_id, row_id, row_seq, &kind, EventClass::Canonical, &payload).await;
+    }
+    if !applied.is_empty() && applied.len() <= BATCH_FANOUT_MAX {
+        let rows: Vec<Value> = applied
+            .iter()
+            .map(|(row_id, row_seq, kind, payload)| {
+                json!({
+                    "id": row_id,
+                    "session_id": session_id,
+                    "sequence": row_seq,
+                    "kind": kind,
+                    "class": "canonical",
+                    "payload": payload,
+                    "created_at": crate::db::now_ts(),
+                })
+            })
+            .collect();
+        let (row_id, row_seq, kind, head_payload) = applied.into_iter().next().unwrap();
+        crate::events::fanout_row_batched(
+            st,
+            session_id,
+            row_id,
+            row_seq,
+            &kind,
+            EventClass::Canonical,
+            &head_payload,
+            Some(rows),
+        )
+        .await;
+    } else {
+        for (row_id, row_seq, kind, payload) in applied {
+            fanout_row(st, session_id, row_id, row_seq, &kind, EventClass::Canonical, &payload).await;
+        }
     }
     if !push.entries.is_empty() || reinit {
         tracing::info!(
@@ -498,7 +537,7 @@ pub async fn reset_chain(st: &AppState, session_id: &str) -> Result<(), sqlx::Er
     sqlx::query(
         "UPDATE session_events SET superseded = 1
           WHERE session_id = ?1 AND superseded = 0
-            AND kind IN ('message.end','tool.end','session.compact')",
+            AND kind IN ('message.end','tool.end','session.compact','tool.start')",
     )
     .bind(session_id)
     .execute(&st.pool)
@@ -749,6 +788,48 @@ mod chain_tests {
         }
         let vis = t.visible().await;
         assert_eq!(vis.len(), 1);
+        assert!(vis[0].1.contains("\"chain\":true"));
+    }
+
+    #[tokio::test]
+    async fn settle_supersedes_live_tool_start_and_lists_ids() {
+        let t = setup("tstart").await;
+        // live turn: tool.start then tool.end (scratch rows)
+        t.ingest(
+            1,
+            json!({ "kind": "tool.start", "tool_call_id": "tc1", "name": "bash", "args": "{}" }),
+        )
+        .await;
+        t.ingest(
+            2,
+            json!({ "kind": "tool.end", "tool_call_id": "tc1", "name": "bash", "output": "ok" }),
+        )
+        .await;
+        let vis = t.visible().await;
+        assert_eq!(vis.len(), 2, "both live rows visible while the tool runs");
+
+        match t
+            .apply(&t.push(
+                None,
+                vec![ChainEntryIn {
+                    entry_id: "a".into(),
+                    parent_id: None,
+                    kind: "tool.end".into(),
+                    payload: json!({ "tool_call_id": "tc1", "name": "bash", "args": "{}", "output": "ok" }),
+                }],
+            ))
+            .await
+        {
+            ApplyOutcome::Applied { replaced, .. } => {
+                assert!(replaced.contains(&"tc1".to_string()), "tool id reported: {replaced:?}")
+            }
+            other => panic!("expected applied, got {other:?}"),
+        }
+        let vis = t.visible().await;
+        // exactly one tool row survives: the durable chain row. The live
+        // tool.start MUST be claimed too - a window full of orphan starts
+        // renders "running" stubs and pins tools to the turn head.
+assert_eq!(vis.len(), 1, "chain row alone remains: {vis:?}");
         assert!(vis[0].1.contains("\"chain\":true"));
     }
 

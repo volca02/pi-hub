@@ -515,6 +515,21 @@ pub async fn fanout_row(
     class: EventClass,
     payload: &Value,
 ) {
+    fanout_row_batched(st, session_id, id, sequence, kind, class, payload, None).await;
+}
+
+/// `batch`: rows that landed in the same chain push; browsers apply them as
+/// a unit (shared `replaces` list). None = standalone row.
+pub async fn fanout_row_batched(
+    st: &AppState,
+    session_id: &str,
+    id: i64,
+    sequence: i64,
+    kind: &str,
+    class: EventClass,
+    payload: &Value,
+    batch: Option<Vec<Value>>,
+) {
     let owner: Option<i64> = sqlx::query_scalar("SELECT owner_user_id FROM sessions WHERE id = ?1")
         .bind(session_id)
         .fetch_optional(&st.pool)
@@ -528,6 +543,7 @@ pub async fn fanout_row(
         class: class.as_str().to_string(),
         payload: payload.clone(),
         created_at: now_ts(),
+        batch,
     };
     st.fanout.publish(FanMsg::Event {
         owner,
