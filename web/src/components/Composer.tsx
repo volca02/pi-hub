@@ -79,7 +79,14 @@ function usePasteBlocks(
       top: `${taRect.top}px`,
       width: `${taRect.width}px`,
       boxSizing: "border-box",
-      font: cs.font,
+      // explicit longhands: the computed `font` shorthand is unreliable in
+      // some engines, and a wrong font here misplaces every measured box
+      fontFamily: cs.fontFamily,
+      fontSize: cs.fontSize,
+      fontWeight: cs.fontWeight,
+      fontStyle: cs.fontStyle,
+      fontStretch: cs.fontStretch,
+      fontVariant: cs.fontVariant,
       lineHeight: cs.lineHeight,
       letterSpacing: cs.letterSpacing,
       padding: cs.padding,
@@ -534,8 +541,10 @@ export default function Composer({
           key={`${b.token}:${i}`}
           aria-hidden
           data-testid="paste-chip"
-          className="pointer-events-none fixed z-40 flex items-center justify-center overflow-hidden rounded-full border border-violet-500/50 bg-white shadow-sm dark:bg-zinc-900"
-          style={{ left: b.left, top: b.top + 1, width: b.width, height: b.height - 2 }}
+          className="pointer-events-none fixed z-40 flex items-center justify-center overflow-hidden rounded-[5px] border border-violet-500/50 bg-white shadow-sm dark:bg-zinc-900"
+          /* inflate past the glyph band on every side: the box must fully
+             contain the raw text it replaces, corners included */
+          style={{ left: b.left - 2, top: b.top - 2, width: b.width + 4, height: b.height + 4 }}
         >
           {b.label ? <span className="mono text-[10px] leading-none whitespace-nowrap text-violet-700 dark:text-violet-300">{b.label}</span> : null}
         </div>
