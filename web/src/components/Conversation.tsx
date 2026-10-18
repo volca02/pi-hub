@@ -155,24 +155,41 @@ export default function Conversation({
     if (el.scrollTop < 240 && loaded.hasMore && !older && !loading) void loadOlder();
   };
 
-  const streamKey = (() => {
-    const last = transcript.items[transcript.items.length - 1];
-    if (!last) return 0;
-    const body =
-      last.blocks?.reduce((n, b) => n + b.text.length, 0) ??
-      last.updates?.reduce((n, u) => n + u.length, 0) ??
-      last.events.length;
-    // payload-bearing rows (queue snapshots, compaction markers) update in
-    // place - without the payload size in the key the follow-scroll misses
-    // them and queued chips appear below the fold unnoticed
-    const payload = last.payload ? JSON.stringify(last.payload).length : 0;
-    return last.key + ":" + body + ":" + payload;
-  })();
-
+  /* stick-to-bottom follow. The old version keyed off a content hash and
+     missed every height change that added no content: expanded tool cards,
+     disclosure toggles, images, window/keyboard resizes. Watch the DOM
+     instead: any mutation in the stream or resize of the box re-pins the
+     view when (and only when) the user is already at the bottom. Scrolling
+     up flips atBottom via onScroll, and that flips next follow to a no-op -
+     the user's intent always wins the race. rAF-throttled: a streaming
+     transcript mutates per frame, a scroll belongs once per frame. */
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && atBottom.current) el.scrollTop = el.scrollHeight;
-  }, [streamKey]);
+    if (!el) return;
+    let raf = 0;
+    const follow = () => {
+      raf = 0;
+      if (atBottom.current) el.scrollTop = el.scrollHeight;
+    };
+    const mo = new MutationObserver(() => {
+      if (!raf) raf = requestAnimationFrame(follow);
+    });
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
+    const ro = new ResizeObserver(follow);
+    ro.observe(el);
+    return () => {
+      mo.disconnect();
+      ro.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, []);
+
+  /* a freshly opened view starts at its bottom edge, where live is */
+  useEffect(() => {
+    atBottom.current = true;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [session.id]);
 
   const gap = transcript.gap || session.gap;
 
