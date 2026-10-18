@@ -357,6 +357,13 @@ const Item = memo(function Item({ item }: { item: TranscriptItem }) {
           <div className="h-px flex-1 bg-violet-500/30" />
         </div>
       );
+    case "user.queued": {
+      /* legacy shim: per-item chips from pre-agent.queue bundles, consumed
+         when the user echo lands (handled in the transcript reducer) */
+      const text = String(item.payload?.text ?? "");
+      const label = String(item.payload?.label ?? "queued in pi");
+      return <QueueChip label={label} text={text} />;
+    }
     case "agent.queue": {
       /* pi's authoritative snapshot: newest stamp replaced the old one, so
          this always shows pi's actual queue and nothing else */

@@ -18,7 +18,7 @@ export interface TranscriptItem {
   seq: number;
   ts: string;
   /** message.start/delta/end (end may arrive alone, e.g. from history.snapshot) */
-  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "agent.commands" | "error";
+  kind: "message" | "tool" | "agent.state" | "session.meta" | "history.gap" | "session.compact" | "session.compacting" | "agent.queue" | "user.queued" | "agent.commands" | "error";
   /* message */
   messageId?: string;
   role?: string;
@@ -47,6 +47,11 @@ export interface Transcript {
   items: TranscriptItem[];
   busy: boolean | null;
   gap: boolean;
+}
+
+/** same normalization the echo dedup uses: collapse whitespace, 120-char prefix */
+export function normText(t: string): string {
+  return t.replace(/\s+/g, " ").trim().slice(0, 120);
 }
 
 const asObj = (p: unknown): Record<string, unknown> =>
@@ -299,12 +304,28 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
       }
       break;
     }
-    case "user.queued":
-      // retired: pi's agent.queue digest snapshot is the only queue truth
+    case "user.queued": {
+      // Legacy shim for sessions whose extension predates agent.queue:
+      // per-item rows, live-only, consumed when the eventual user echo shows
+      // up (same normalized prefix). Once a session has ever stamped a real
+      // agent.queue digest, that snapshot owns the UI and these are noise.
+      const qp = p as { text?: unknown; mode?: unknown; api?: unknown };
+      if (qp.api !== 1 || typeof qp.text !== "string") break;
+      if (items.some((i) => i.kind === "agent.queue")) break;
+      const label = qp.mode === "steer" ? "steering pi" : qp.mode === "followUp" ? "follow-up queued in pi" : "queued in pi";
+      items.push({ ...newItem(ev, "user.queued"), payload: { text: qp.text, label } });
       break;
+    }
     case "history.snapshot": {
-      // Server re-synthesizes snapshots as message.end / tool.end rows, but a raw
-      // snapshot may reach the browser: replace the live transcript authoritatively.
+      // A snapshot is authoritative for a COLD view (session opened, resync
+      // button). Applied onto a transcript that already shows conversation it
+      // must NOT erase: pi's own snapshot drops tool calls after compaction,
+      // which rendered as "tools vanish when the turn settles". Show the
+      // compaction divider instead and leave the rendered history intact.
+      if (items.some((i) => i.kind === "message" || i.kind === "tool")) {
+        items.push({ ...newItem(ev, "session.compact"), payload: { reason: "snapshot" } });
+        break;
+      }
       return { items: snapshotItems(ev, items), busy, gap };
     }
     case "history.gap": {
@@ -326,11 +347,27 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     default:
       break; // unknown kind: ignore rather than break the transcript
   }
+  // A legacy queued chip is consumed the moment pi's user echo lands: match
+  // on the 120-char normalized prefix (payloads may be truncated elsewhere).
+  for (let i = items.length - 1; i >= 0; i--) {
+    const chip = items[i];
+    if (chip.kind !== "user.queued") continue;
+    const want = normText(String(chip.payload?.text ?? ""));
+    const consumed = items
+      .slice(i + 1)
+      .some(
+        (later) =>
+          later.kind === "message" &&
+          later.role === "user" &&
+          normText(transcriptText(later)) === want,
+      );
+    if (consumed) items.splice(i, 1);
+  }
   // Pending chips always sit at the bottom of the transcript, like pi's TUI
   // queue display: their position in the event stream would otherwise strand
   // them above everything streamed after they were queued.
   let pinned = items;
-  const chip = (i: TranscriptItem) => i.kind === "agent.queue";
+  const chip = (i: TranscriptItem) => i.kind === "agent.queue" || i.kind === "user.queued";
   if (items.some(chip)) {
     pinned = items.filter((i) => !chip(i)).concat(items.filter(chip));
   }

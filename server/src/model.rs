@@ -55,7 +55,11 @@ impl EventClass {
 pub fn known_event_kind(kind: &str) -> Option<EventClass> {
     Some(match kind {
         "message.start" | "message.delta" | "tool.update" | "agent.queue" | "agent.commands"
-        | "session.compacting" => EventClass::Intermediate,
+        | "session.compacting"
+        // Legacy shim: sessions on pre-agent.queue bundles still emit per-item
+        // user.queued rows. Live-only (never in history windows) so chips are
+        // transient by construction; disappears once the session /reloads.
+        | "user.queued" => EventClass::Intermediate,
         "message.end" | "tool.start" | "tool.end" | "session.meta" | "history.snapshot"
         | "history.gap" | "session.compact" => EventClass::Canonical,
         "agent.state" => EventClass::Presence,
@@ -415,4 +419,13 @@ pub enum FanMsg {
         command: Arc<CommandOut>,
         session: Option<SessionSummaryOut>,
     },
+}
+
+#[cfg(test)]
+mod legacy_queue_tests {
+    use super::*;
+    #[test]
+    fn user_queued_is_accepted_as_intermediate() {
+        assert!(matches!(known_event_kind("user.queued"), Some(EventClass::Intermediate)));
+    }
 }

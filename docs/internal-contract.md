@@ -88,7 +88,7 @@ Event kinds (in `event.kind`), class in parens:
 - `session.meta` (canonical) `{name?,model?,thinking_level?,cwd?,context_used?,context_max?}`
 - `history.snapshot` (canonical) `{messages:[ …history message objects below… ]}` — full authoritative replacement for live transcript: server replaces all `message.*`/`tool.*` canonical events for that session with synthesized canonical events from snapshot, resets per-runtime cursor baseline
 - `history.gap` (canonical) `{from,to}` explicit loss marker
-- `user.queued` — **retired**: dropped by the server as an unknown kind, never rendered. pi's `agent.queue` digest snapshot is the only queue truth (see below). Echoes exist only for the undelivered hub backlog (`pending`/`dispatched` commands); mode wording died with the guessing.
+- `user.queued` (intermediate, **legacy shim**) `{text, mode:"followUp"|"steer", api:1}` — emitted only by extension bundles predating `agent.queue`. Accepted, live-only (never in history windows), rendered as a transient chip pinned at the bottom, and consumed client-side when the eventual user message echo lands (120-char normalized prefix). Rows without `api:1` are ignored. Once ANY `agent.queue` stamp is live for the session, these are dropped unrendered. `agent.queue` remains the queue truth; the shim exists so not-yet-reloaded sessions are not blind.
 - `agent.queue` (intermediate) `{digest: string|null, steering: string[], follow_up: string[], api:1}` — **the queue authority**. pi emits `queue_update` on every queue change (console-typed, hub-delivered, edited, consumed, cleared); the extension stamps the full snapshot, deduped on a sha256 prefix of `[steering, follow_up]`. `digest: null` is the hash of "nothing queued" and means the queue is empty. The server rewrites ONE row per (session, runtime) in place (latest wins, enforced by a partial unique index); the web applies snapshots wholesale. On reconnect the extension forces one re-stamp, so hub restarts and web reloads self-heal. When any `agent.queue` item is live for a session, the web suppresses inferred queue UI (command echoes, `user.queued`) for prompt kinds.
 - `agent.commands` (intermediate) `{digest, commands:[{name, description?, source?}], api:1}` — pi's accessible slash-command registry (`pi.getCommands()`: extension commands, prompt templates, skill commands). Same stamp contract as `agent.queue` (digest-deduped, one coalesced row per session+runtime, re-stamped on fresh connection edges). The web composer renders `/`-menus from it plus hub-native `/stop` and `/compact` (command kinds). The web thinking selector posts `set_thinking {level}` when the runtime advertises that capability; current level rides `session.meta.thinking_level`.
 - `session.compacting` (intermediate) `{reason}` — live "compacting…" interleave from pi's `compaction_start`; the durable `session.compact` marker replaces it when compaction finishes.
@@ -219,6 +219,12 @@ Verified against installed pi 1.0.3 (`dist/core/extensions/types.d.ts`):
 - Generation token: every socket/timer callback carries `gen`; obsolete-gen callbacks no-op. `session_shutdown` bumps gen, closes socket, clears timers, clears status. `session_start` starts worker async (never in factory).
 - Config: `~/.pi/agent/pi-hub/config.json` `{endpoint, installation_id?}`; creds `credentials.json` 0600 `{token}`. Atomic write (tmp+rename), dir 0700.
 - Commands: `/hub-doctor [--probe] [--verbose] [--json]`, `/hub-setup`, plus `/hub-on`, `/hub-off`, `/hub-reconnect`. Setup uses `ctx.ui.input` (secret via `ctx.ui.editor` is visible → if `!ctx.hasUI` print instructions, never hang).
+
+**Live `history.snapshot` is non-destructive:** a snapshot rebuilds only a
+transcript that has no conversation items yet (cold open, resync). Applied onto
+a populated transcript it renders a compaction divider instead - pi's own
+snapshot drops tool calls after compaction, so blind replacement reads as
+"tool calls vanish when the turn settles".
 
 **Extension self-update:** `GET /api/v1/ext/manifest` carries `x-ext-version`,
 sha256 over the sorted `name\0content` of every served `.ts` file (12 hex chars).
