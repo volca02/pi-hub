@@ -17,7 +17,6 @@ import {
   classOf,
   decodeFrame,
   encodeFrame,
-  EXTENSION_VERSION,
   frameByteLength,
   PROTOCOL_VERSION,
   type ChainCheckFrame,
@@ -58,6 +57,7 @@ export interface ConnectionDeps {
   currentGen: () => number;
   machineName: string;
   piVersion: string;
+  extVersion: string;
   capabilities: string[];
   /** Plain session info captured from live contexts (never a ctx object). */
   getActiveSession: () => SessionMetaFrame | null;
@@ -338,7 +338,7 @@ export class ConnectionWorker {
       type: "hello",
       runtime_id: this.deps.runtimeId,
       machine_name: this.deps.machineName,
-      extension_version: EXTENSION_VERSION,
+      extension_version: this.deps.extVersion,
       pi_version: this.deps.piVersion,
       capabilities: this.deps.capabilities,
       last_seq: Math.max(this.deps.lastSeqSent(), this.lastSeq),

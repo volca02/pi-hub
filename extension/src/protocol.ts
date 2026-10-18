@@ -7,7 +7,6 @@
  */
 
 export const PROTOCOL_VERSION = 1;
-export const EXTENSION_VERSION = "0.1.0";
 export const SUPPORTED_PROTOCOL = 1;
 
 export type EventClass = "canonical" | "intermediate" | "presence";

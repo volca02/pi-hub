@@ -369,6 +369,7 @@ export class Lifecycle {
       currentGen: () => this.gen,
       machineName: process.env.PI_HUB_MACHINE || hostname(),
       piVersion: this.deps.piVersion || "unknown",
+      extVersion: this.deps.extVersion ?? "dev",
       capabilities: this.capabilities(),
       getActiveSession: () => this.activeSessionFrame(),
       isBusy: () => this.busy,
