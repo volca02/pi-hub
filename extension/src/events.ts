@@ -160,6 +160,19 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
     (name: string, fn: (event: any, ctx: ExtensionContextT) => void) =>
     (event: any, ctx: ExtensionContextT): void => {
       try {
+        // Startup edge, lazily: child AgentSessions (pi-subagents) never fire
+        // session_start for their extension runners - a subagent's pi-hub
+        // instance would otherwise sit dormant while its agent works (and the
+        // manager DOES emit session_shutdown on child teardown, so teardown
+        // was never the problem). Any first handled event starts the session.
+        if (ctx && name !== "session_start" && name !== "session_shutdown" && !lc.hasSession) {
+          lc.onSessionStart(pi, ctx);
+          try {
+            lc.bindSessionManager(ctx.sessionManager, ctx.model?.id, ctx.thinkingLevel);
+          } catch {
+            /* context shape guard lives in onSessionStart already */
+          }
+        }
         fn(event, ctx);
       } catch (e) {
         try {

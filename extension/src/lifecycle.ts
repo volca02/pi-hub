@@ -135,9 +135,16 @@ export class Lifecycle {
   // generation management
   // -------------------------------------------------------------------------
 
+  /** True between (lazy) start and session_shutdown. */
+  get hasSession(): boolean {
+    return this.sessionLive;
+  }
+  private sessionLive = false;
+
   /** session_start: bump generation, capture plain snapshots, start worker async. */
   onSessionStart(pi: ExtensionAPIT, ctx: ExtensionContextT): void {
     this.teardown("session_start replacement");
+    this.sessionLive = true;
     this.gen++;
     this.lastUnackedSent = 0;
     const gen = this.gen;
@@ -164,6 +171,7 @@ export class Lifecycle {
   /** session_shutdown: invalidate gen, close socket, clear timers + footer. */
   onSessionShutdown(): void {
     this.teardown("session_shutdown");
+    this.sessionLive = false;
     this.gen++;
     this.pi = null;
     this.currentCtx = null;

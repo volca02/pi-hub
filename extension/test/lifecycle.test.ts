@@ -218,3 +218,27 @@ test("accessible command registry stamps with digest dedupe", () => {
   // sorted by name: registry order is not significant
   expect((stamps()[1].payload?.commands as { name: string }[]).map((c) => c.name)).toEqual(["deploy", "review"]);
 });
+
+test("lazy startup: subagent sessions boot pi-hub without session_start", () => {
+  const status = new StatusStore(0);
+  const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0 });
+  const handlers = new Map<string, (e: any, c: any) => void>();
+  const pi = {
+    on: (name: string, h: any) => {
+      handlers.set(name, h);
+      return () => {};
+    },
+    registerCommand: () => {},
+    events: {},
+  } as any;
+  registerEventHandlers(pi, lc);
+
+  expect(lc.hasSession).toBe(false);
+  // a subagent runner's FIRST event (no session_start ever) must boot the session
+  handlers.get("agent_start")!({}, fakeCtx("sess_lazy"));
+  expect(lc.hasSession).toBe(true);
+
+  // child teardown (pi-subagents emits session_shutdown on child teardown)
+  handlers.get("session_shutdown")!({}, fakeCtx("sess_lazy"));
+  expect(lc.hasSession).toBe(false);
+});
