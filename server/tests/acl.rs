@@ -493,3 +493,57 @@ async fn queue_gauge_survives_for_cold_readers() {
         .any(|e| e["kind"] == json!("agent.queue") && e["payload"]["digest"] == json!("abc123"));
     assert!(gone, "queue chips reappear on an idle session");
 }
+
+#[tokio::test]
+async fn fts_search_indexes_live_events_and_honors_tenants() {
+    let base = spawn().await;
+    let (s, _, _) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    for (u, e) in [("alice", "a@t.l"), ("bob", "b@t.l")] {
+        let (s, _) = req(&base, "POST", "/api/v1/users", Some(json!({"username":u,"email":e,"password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+        assert_eq!(s, 201);
+    }
+    let alice = login(&base, "alice", "Us3r-Pass!").await;
+    let bob = login(&base, "bob", "Us3r-Pass!").await;
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"a"})), &alice).await;
+    let mut aws = agent_ws(&base, &tok["token"].as_str().unwrap().to_string()).await;
+    hello_ok(&mut aws, "rt_s_1", "s-native").await;
+    let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&alice), None).await;
+    let ss = sess["sessions"][0]["id"].as_str().unwrap().to_string();
+
+    aws.send(Message::Text(
+        json!({"v":1,"type":"event","runtime_id":"rt_s_1","seq":1,
+            "session":{"native_id":"s-native","model":"t","context_used":1,"context_max":2},
+            "event":{
+            "kind":"message.end","class":"canonical",
+            "payload":{"message_id":"im9","role":"assistant","text":"the mango cart rolled past the window"}
+        }}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+
+    // triggers index synchronously with ingest; retry only for HTTP/ack races
+    let mut hits = json!([]);
+    for _ in 0..40 {
+        let (s, r) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/search?q=mango"), None, Some(&alice), None).await;
+        assert_eq!(s, 200);
+        hits = r["results"].clone();
+        if !hits.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(hits[0]["kind"], "message.end");
+        let snip = hits[0]["snippet"].as_str().unwrap().to_string();
+    assert!(snip.contains("\u{1}man") && snip.contains("assistant"), "{snip}");
+
+    // short queries answer empty (trigram floor), not an error
+    let (s, r) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/search?q=ma"), None, Some(&alice), None).await;
+    assert_eq!(s, 200);
+    assert_eq!(r["results"].as_array().unwrap().len(), 0);
+
+    // bob cannot search alice's session
+    let (s, _) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/search?q=mango"), None, Some(&bob), None).await;
+    assert!(s >= 400);
+}

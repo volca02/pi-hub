@@ -86,6 +86,32 @@ pub async fn connect(database_url: &str, max_size: u32) -> Result<SqlitePool, Ap
         .run(&pool)
         .await
         .map_err(|e| AppError::Db(format!("migration failed: {e}")))?;
+    // The search index is derived data. Triggers only know rows written
+    // after their creation, so backfill whatever they predate; if the FTS
+    // table is ever dropped or corrupted this rebuilds it - the events
+    // table is the source of truth, the index is disposable.
+    sqlx::query(
+        "INSERT OR REPLACE INTO events_fts(rowid, session_id, kind, created_at, body)
+         SELECT se.id, se.session_id, se.kind, se.created_at,
+           substr(CASE
+             WHEN se.kind = 'message.end' THEN
+               coalesce(json_extract(se.payload,'$.role'),'') || ' ' ||
+               coalesce(json_extract(se.payload,'$.text'),'') || ' ' ||
+               coalesce(json_extract(se.payload,'$.thinking'),'')
+             WHEN se.kind = 'tool.start' THEN
+               coalesce(json_extract(se.payload,'$.name'),'') || ' ' ||
+               substr(coalesce(json_extract(se.payload,'$.args'),''), 1, 800)
+             ELSE
+               coalesce(json_extract(se.payload,'$.name'),'') || ' ' ||
+               substr(coalesce(json_extract(se.payload,'$.output'),''), 1, 800)
+           END, 1, 4000)
+         FROM session_events se
+         WHERE se.kind IN ('message.end','tool.start','tool.end')
+           AND NOT EXISTS (SELECT 1 FROM events_fts f WHERE f.rowid = se.id)",
+    )
+    .execute(&pool)
+    .await
+    .ok();
     // busy is live presence, not history: nothing is generating before the
     // first connection, and reconnecting agents re-publish their state.
     sqlx::query("UPDATE sessions SET busy = 0")

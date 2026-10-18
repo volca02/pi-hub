@@ -44,6 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions", get(h_sessions))
         .route("/sessions/{id}", get(h_session_get))
         .route("/sessions/{id}/events", get(h_session_events))
+        .route("/sessions/{id}/search", get(h_session_search))
         .route("/sessions/{id}/archive", post(h_session_archive))
         .route("/sessions/{id}/resync", post(h_session_resync))
         .route(
@@ -1257,6 +1258,60 @@ async fn h_session_events(
         StatusCode::OK,
         &json!({ "events": events, "has_more": has_more }),
     ))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// Trigram search over a session's indexed transcript. Results carry the
+/// session_events rowid so the browser can jump there with the normal
+/// `?before=` paging.
+async fn h_session_search(
+    State(st): State<AppState>,
+    user: UserOut,
+    Path(id): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Response, ApiError> {
+    session_authorized(&st, &user, &id).await?;
+    let term = q.q.trim().to_string();
+    // the trigram tokenizer needs >= 3 characters; shorter queries are
+    // answered empty rather than round-tripping a guaranteed miss
+    if term.chars().count() < 3 {
+        return Ok(json_resp(StatusCode::OK, &json!({ "results": [] })));
+    }
+    // quote the term: a search box is a text box, not FTS query syntax
+    let phrase = format!("\"{}\"", term.replace('"', "\"\""));
+    let limit = q.limit.unwrap_or(30).clamp(1, 100);
+    let rows: Vec<(i64, String, String, String)> = match sqlx::query_as(
+        "SELECT rowid, kind, created_at,
+                snippet(events_fts, 3, char(1), char(1), ' ... ', 16)
+         FROM events_fts
+         WHERE session_id = ?1 AND events_fts MATCH ?2
+         ORDER BY rank
+         LIMIT ?3",
+    )
+    .bind(&id)
+    .bind(&phrase)
+    .bind(limit)
+    .fetch_all(&st.pool)
+    .await
+    {
+        Ok(r) => r,
+        // malformed MATCH input is a user problem, not a 500
+        Err(_) => return Ok(json_resp(StatusCode::OK, &json!({ "results": [] }))),
+    };
+    let results: Vec<Value> = rows
+        .into_iter()
+        .map(|(event_id, kind, created_at, snippet)| {
+            json!({ "event_id": event_id, "kind": kind, "created_at": created_at, "snippet": snippet })
+        })
+        .collect();
+    Ok(json_resp(StatusCode::OK, &json!({ "results": results })))
 }
 
 #[derive(Deserialize)]
