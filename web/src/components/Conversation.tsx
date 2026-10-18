@@ -33,6 +33,7 @@ export default function Conversation({
   onCommandsChanged,
   onPiCommands,
   allSessions,
+  sendTick,
 }: {
   session: SessionSummary;
   /** every session the user owns: subagent cards resolve children here */
@@ -49,6 +50,8 @@ export default function Conversation({
   onCommandsChanged: () => void;
   /** pi's accessible slash-command registry (agent.commands stamps) */
   onPiCommands: (cmds: SlashCommand[]) => void;
+  /** bumps on every send from the composer: re-engages the bottom stick */
+  sendTick: number;
 }) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const [loaded, setLoaded] = useState<Loaded>({ events: [], hasMore: false });
@@ -149,7 +152,7 @@ export default function Conversation({
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     /* infinite scroll up: reading history should not require discovering a
        button at the far end of the scroll area */
     if (el.scrollTop < 240 && loaded.hasMore && !older && !loading) void loadOlder();
@@ -184,12 +187,14 @@ export default function Conversation({
     };
   }, []);
 
-  /* a freshly opened view starts at its bottom edge, where live is */
+  /* a freshly opened view starts at its bottom edge, where live is; a
+     send re-engages the stick even after reading history, so the message
+     you just wrote is always the thing you land on */
   useEffect(() => {
     atBottom.current = true;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [session.id]);
+  }, [session.id, sendTick]);
 
   const gap = transcript.gap || session.gap;
 

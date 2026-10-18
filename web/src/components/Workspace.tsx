@@ -13,6 +13,7 @@ export default function Workspace({ route }: { route: string[] }) {
   const hub = useHub();
   const [drawer, setDrawer] = useState<"none" | "sidebar">("none");
   const [refreshKey, setRefreshKey] = useState(0);
+  const [sendTick, setSendTick] = useState(0);
   const [piCommands, setPiCommands] = useState<SlashCommand[]>([]);
   const tailRef = useRef<((ev: EventRow) => void) | null>(null);
 
@@ -215,6 +216,7 @@ export default function Workspace({ route }: { route: string[] }) {
               onArchive={() => void sendArchive()}
               onCommandsChanged={reload}
               onPiCommands={setPiCommands}
+              sendTick={sendTick}
             />
             <Composer
               session={session}
@@ -223,6 +225,9 @@ export default function Workspace({ route }: { route: string[] }) {
               onSubmitted={() => {
                 reload();
                 void hub.refresh();
+                // your own message is the thing you want to see: a send
+                // re-engages follow-to-bottom no matter where the view sits
+                setSendTick((t) => t + 1);
               }}
             />
             {cmdError ? (
