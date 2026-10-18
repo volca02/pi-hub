@@ -1,0 +1,275 @@
+/*
+ * Palette themes: Tailwind v4 utilities compile to var(--color-*), so a
+ * theme is nothing but a palette table - no component changes, no class
+ * churn, works with opacity modifiers (color-mix reads the same variables).
+ *
+ * The app reads zinc-* as its neutral surface ramp (backgrounds low in light
+ * mode, high in dark mode; text the other way) and violet/indigo as the
+ * primary/subagent accents. A theme therefore remaps those scales per color
+ * scheme; status colors (red/amber/emerald/sky) get tasteful variants so
+ * danger never stops reading as danger. `default` = the stock zinc/violet.
+ */
+
+/* ---- Catppuccin Mocha (dark) / Latte (light) ------------------------- */
+html.dark[data-theme="catppuccin"] {
+  --color-zinc-50: #f5f7fb;
+  --color-zinc-100: #c6d0e0;
+  --color-zinc-200: #9399b2;
+  --color-zinc-300: #9399b2;
+  --color-zinc-400: #7f849c;
+  --color-zinc-500: #6c7086;
+  --color-zinc-600: #585b70;
+  --color-zinc-700: #45475a;
+  --color-zinc-800: #313244;
+  --color-zinc-900: #1e1e2e;
+  --color-zinc-950: #11111b;
+  --color-violet-300: #dbc4ff;
+  --color-violet-400: #cba6f7;
+  --color-violet-500: #b58ef0;
+  --color-violet-600: #a377e6;
+  --color-violet-700: #9163d9;
+  --color-indigo-300: #b4d3fb;
+  --color-indigo-400: #89b4fa;
+  --color-indigo-500: #7ca2f7;
+  --color-indigo-600: #6a90ec;
+  --color-indigo-700: #5a7dd8;
+  --color-sky-300: #b5e6f0;
+  --color-sky-400: #89dceb;
+  --color-sky-500: #74c7ec;
+  --color-sky-600: #5fb4d9;
+  --color-sky-700: #4d9cc0;
+  --color-sky-800: #3d82a3;
+  --color-emerald-300: #c6f0be;
+  --color-emerald-400: #a6e3a1;
+  --color-emerald-500: #85d184;
+  --color-emerald-700: #5fae6f;
+  --color-amber-400: #f9e2af;
+  --color-amber-500: #f5cd8b;
+  --color-amber-600: #e3b574;
+  --color-amber-700: #c79a5c;
+  --color-red-300: #f8b8b8;
+  --color-red-400: #f5a3a3;
+  --color-red-500: #f38ba8;
+  --color-red-600: #e6718f;
+  --color-red-700: #cc5c7a;
+  --color-white: #cdd6f4;
+  --color-black: #11111b;
+}
+html[data-theme="catppuccin"]:not(.dark) {
+  --color-zinc-50: #ffffff;
+  --color-zinc-100: #eff1f5;
+  --color-zinc-200: #e6e9ef;
+  --color-zinc-300: #ccd0da;
+  --color-zinc-400: #9ca0b0;
+  --color-zinc-500: #7c7f93;
+  --color-zinc-600: #6c6f85;
+  --color-zinc-700: #5c5f77;
+  --color-zinc-800: #4c4f69;
+  --color-zinc-900: #4c4f69;
+  --color-zinc-950: #383a4e;
+  --color-violet-300: #a675f5;
+  --color-violet-400: #9256f0;
+  --color-violet-500: #8839ef;
+  --color-violet-600: #7729e0;
+  --color-violet-700: #6725c2;
+  --color-indigo-300: #74a2fb;
+  --color-indigo-400: #4c84f8;
+  --color-indigo-500: #1e66f5;
+  --color-indigo-600: #1b58d8;
+  --color-indigo-700: #184cb8;
+  --color-sky-300: #4cc2e8;
+  --color-sky-400: #21b0dd;
+  --color-sky-500: #04a5e5;
+  --color-sky-600: #0490c7;
+  --color-sky-700: #0479a8;
+  --color-sky-800: #04658c;
+  --color-emerald-300: #6fc368;
+  --color-emerald-400: #55b24e;
+  --color-emerald-500: #40a02b;
+  --color-emerald-700: #307a22;
+  --color-amber-400: #efab4e;
+  --color-amber-500: #df8e1d;
+  --color-amber-600: #c27a15;
+  --color-amber-700: #a2650f;
+  --color-red-300: #e35d6c;
+  --color-red-400: #db3c52;
+  --color-red-500: #d20f39;
+  --color-red-600: #b50d31;
+  --color-red-700: #970a28;
+}
+
+/* ---- Dracula (dark) / day-Dracula (light) ---------------------------- */
+html.dark[data-theme="dracula"] {
+  --color-zinc-50: #f8f8f2;
+  --color-zinc-100: #f8f8f2;
+  --color-zinc-200: #bdbdd6;
+  --color-zinc-300: #8b93b8;
+  --color-zinc-400: #6272a4;
+  --color-zinc-500: #565a70;
+  --color-zinc-600: #44475a;
+  --color-zinc-700: #343746;
+  --color-zinc-800: #282a36;
+  --color-zinc-900: #21222c;
+  --color-zinc-950: #191a21;
+  --color-violet-300: #dcc3ff;
+  --color-violet-400: #bd93f9;
+  --color-violet-500: #a97bf2;
+  --color-violet-600: #9668e5;
+  --color-violet-700: #8357d2;
+  --color-indigo-300: #b8f3ff;
+  --color-indigo-400: #8be9fd;
+  --color-indigo-500: #6fdcf2;
+  --color-indigo-600: #59c8de;
+  --color-indigo-700: #47adc4;
+  --color-sky-300: #b8f3ff;
+  --color-sky-400: #8be9fd;
+  --color-sky-500: #6fdcf2;
+  --color-sky-600: #59c8de;
+  --color-sky-700: #47adc4;
+  --color-sky-800: #3894ab;
+  --color-emerald-300: #93f7aa;
+  --color-emerald-400: #69f18c;
+  --color-emerald-500: #50fa7b;
+  --color-emerald-700: #35c75c;
+  --color-amber-400: #f7fca4;
+  --color-amber-500: #f1fa8c;
+  --color-amber-600: #d6dc74;
+  --color-amber-700: #b8bd5e;
+  --color-red-300: #ffa0a0;
+  --color-red-400: #ff8484;
+  --color-red-500: #ff5555;
+  --color-red-600: #e63f3f;
+  --color-red-700: #c73030;
+  --color-white: #f8f8f2;
+  --color-black: #191a21;
+}
+html[data-theme="dracula"]:not(.dark) {
+  --color-zinc-50: #ffffff;
+  --color-zinc-100: #f5f5fa;
+  --color-zinc-200: #e9e9f2;
+  --color-zinc-300: #d8d9e6;
+  --color-zinc-400: #9a9cb5;
+  --color-zinc-500: #75779a;
+  --color-zinc-600: #565a70;
+  --color-zinc-700: #44475a;
+  --color-zinc-800: #282a36;
+  --color-zinc-900: #21222c;
+  --color-zinc-950: #191a21;
+  --color-violet-300: #a985ec;
+  --color-violet-400: #8b57e0;
+  --color-violet-500: #6d33d6;
+  --color-violet-600: #5d28bb;
+  --color-violet-700: #4f23a2;
+  --color-indigo-300: #56b8d4;
+  --color-indigo-400: #1493b8;
+  --color-indigo-500: #0a7ea4;
+  --color-indigo-600: #076c8c;
+  --color-indigo-700: #065a75;
+  --color-sky-300: #3aa8c7;
+  --color-sky-400: #0d95b5;
+  --color-sky-500: #0284a7;
+  --color-sky-600: #02708e;
+  --color-sky-700: #025c75;
+  --color-sky-800: #01495d;
+  --color-emerald-300: #4fbf6c;
+  --color-emerald-400: #2fae53;
+  --color-emerald-500: #15963f;
+  --color-emerald-700: #0f7630;
+  --color-amber-400: #d8a412;
+  --color-amber-500: #b58900;
+  --color-amber-600: #997400;
+  --color-amber-700: #7d5f00;
+  --color-red-300: #e06168;
+  --color-red-400: #d84a52;
+  --color-red-500: #d1363d;
+  --color-red-600: #b32b32;
+  --color-red-700: #94232a;
+}
+
+/* ---- Badwolf: gray fur, steel accents, blood when it matters --------- */
+html.dark[data-theme="badwolf"] {
+  --color-zinc-50: #e4e4e4;
+  --color-zinc-100: #d0d0d0;
+  --color-zinc-200: #bcbcbc;
+  --color-zinc-300: #9e9e9e;
+  --color-zinc-400: #808080;
+  --color-zinc-500: #5e5e5e;
+  --color-zinc-600: #4e4e4e;
+  --color-zinc-700: #3a3a3a;
+  --color-zinc-800: #282828;
+  --color-zinc-900: #262626;
+  --color-zinc-950: #1c1c1c;
+  --color-violet-300: #c3daec;
+  --color-violet-400: #9fc6e8;
+  --color-violet-500: #82b4dd;
+  --color-violet-600: #6aa3cf;
+  --color-violet-700: #5a90bc;
+  --color-indigo-300: #c6dcc7;
+  --color-indigo-400: #a3c2a8;
+  --color-indigo-500: #8aae90;
+  --color-indigo-600: #749a7c;
+  --color-indigo-700: #64886c;
+  --color-sky-300: #b3d9e4;
+  --color-sky-400: #87c5d6;
+  --color-sky-500: #6cb0c4;
+  --color-sky-600: #5898ac;
+  --color-sky-700: #487f92;
+  --color-sky-800: #3a6777;
+  --color-emerald-300: #c8e2b8;
+  --color-emerald-400: #a8cd99;
+  --color-emerald-500: #8cb27c;
+  --color-emerald-700: #6d9360;
+  --color-amber-400: #e8cd8a;
+  --color-amber-500: #d8b45a;
+  --color-amber-600: #bd9943;
+  --color-amber-700: #9e7f35;
+  --color-red-300: #ff9a9a;
+  --color-red-400: #ff7d7d;
+  --color-red-500: #ff5f5f;
+  --color-red-600: #e64a4a;
+  --color-red-700: #c73a3a;
+  --color-white: #e4e4e4;
+  --color-black: #1c1c1c;
+}
+html[data-theme="badwolf"]:not(.dark) {
+  --color-zinc-50: #faf9f6;
+  --color-zinc-100: #f0eee8;
+  --color-zinc-200: #e2dfd6;
+  --color-zinc-300: #c9c5b8;
+  --color-zinc-400: #96928a;
+  --color-zinc-500: #6f6c66;
+  --color-zinc-600: #55524d;
+  --color-zinc-700: #42403c;
+  --color-zinc-800: #302f2c;
+  --color-zinc-900: #262523;
+  --color-zinc-950: #1a1918;
+  --color-violet-300: #7a9db8;
+  --color-violet-400: #5580a3;
+  --color-violet-500: #3f6b8f;
+  --color-violet-600: #35597a;
+  --color-violet-700: #2d4c68;
+  --color-indigo-300: #7fa287;
+  --color-indigo-400: #5c8665;
+  --color-indigo-500: #446b4d;
+  --color-indigo-600: #385a40;
+  --color-indigo-700: #2f4b36;
+  --color-sky-300: #5f96a5;
+  --color-sky-400: #42808f;
+  --color-sky-500: #35798a;
+  --color-sky-600: #2b6473;
+  --color-sky-700: #235160;
+  --color-sky-800: #1c404d;
+  --color-emerald-300: #639c60;
+  --color-emerald-400: #4d8b4a;
+  --color-emerald-500: #3d7a3a;
+  --color-emerald-700: #2e602d;
+  --color-amber-400: #b08c2f;
+  --color-amber-500: #8a6d1f;
+  --color-amber-600: #74591a;
+  --color-amber-700: #5e4815;
+  --color-red-300: #cf6d6d;
+  --color-red-400: #c25454;
+  --color-red-500: #b33a3a;
+  --color-red-600: #963030;
+  --color-red-700: #7c2828;
+}

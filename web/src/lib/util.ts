@@ -7,6 +7,13 @@ export function systemTheme(): Theme {
 }
 
 export function currentTheme(): Theme {
+  // ?theme=dark pins for this tab (links, demos, screenshots) before storage
+  try {
+    const q = new URLSearchParams(window.location.search).get("theme");
+    if (q === "dark" || q === "light") return q;
+  } catch {
+    /* url shape guard */
+  }
   try {
     const v = localStorage.getItem(KEY);
     if (v === "dark" || v === "light") return v;
@@ -28,6 +35,49 @@ export function toggleTheme(): Theme {
     /* ignore */
   }
   applyTheme(next);
+  return next;
+}
+
+/* ------------------------------- palettes -------------------------------- */
+
+const PALETTE_KEY = "pi-hub:palette";
+
+export type Palette = "default" | "catppuccin" | "dracula" | "badwolf";
+export const PALETTES: Palette[] = ["default", "catppuccin", "dracula", "badwolf"];
+
+export function currentPalette(): Palette {
+  try {
+    const q = new URLSearchParams(window.location.search).get("palette");
+    if (q && (PALETTES as string[]).includes(q)) return q as Palette;
+  } catch {
+    /* url shape guard */
+  }
+  try {
+    const v = localStorage.getItem(PALETTE_KEY);
+    if (v && (PALETTES as string[]).includes(v)) return v as Palette;
+  } catch {
+    /* storage may be blocked */
+  }
+  return "default";
+}
+
+export function applyPalette(p: Palette): void {
+  if (p === "default") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.dataset.theme = p;
+}
+
+export function setPalette(p: Palette): void {
+  try {
+    localStorage.setItem(PALETTE_KEY, p);
+  } catch {
+    /* ignore */
+  }
+  applyPalette(p);
+}
+
+export function cyclePalette(): Palette {
+  const next = PALETTES[(PALETTES.indexOf(currentPalette()) + 1) % PALETTES.length];
+  setPalette(next);
   return next;
 }
 

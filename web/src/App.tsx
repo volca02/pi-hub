@@ -3,7 +3,7 @@ import { ApiError } from "./lib/api";
 import { HubCtx, type Hub } from "./lib/hub";
 import { useHubStore } from "./lib/hubstore";
 import { navigate, useHashRoute } from "./lib/router";
-import { applyTheme, currentTheme, toggleTheme, type Theme } from "./lib/util";
+import { applyPalette, applyTheme, cyclePalette, currentPalette, currentTheme, toggleTheme, type Palette, type Theme } from "./lib/util";
 import Login from "./components/Login";
 import Workspace from "./components/Workspace";
 import Tokens from "./components/Tokens";
@@ -20,6 +20,10 @@ export default function App() {
 
   useEffect(() => {
     applyTheme(currentTheme());
+    // ?palette=dracula pins a palette (screenshots, demos, links); it sticks
+    // in storage like the picker would - it is a preference, not a query arg
+    applyTheme(currentTheme());
+    applyPalette(currentPalette());
   }, []);
 
   const onUnauthorized = useCallback(() => {
@@ -122,6 +126,7 @@ export default function App() {
 function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }) {
   const hub = useContext(HubCtx);
   const [theme, setTheme] = useState<Theme>(currentTheme());
+  const [palette, setPaletteState] = useState<Palette>(currentPalette());
   const page = route[0] ?? "sessions";
 
   const nav = (
@@ -153,6 +158,14 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
             <span>{wsConnected ? "live" : "reconnecting"}</span>
           </Badge>
           <span className="meta hidden md:inline">{hub?.user.username}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setPaletteState(cyclePalette())}
+            tooltip={`Palette: ${palette} (click to cycle)`}
+          >
+            ◑
+          </Button>
           <Button
             size="sm"
             variant="ghost"
