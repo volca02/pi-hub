@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
 import {
   createPasteStore,
@@ -30,75 +30,143 @@ const HUB_COMMANDS: Array<SlashCommand & { capability: string; kind: "interrupt"
 const idem = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 /**
- * Hover preview for paste tokens. A textarea cannot report "the mouse is
- * over characters 12..38", so we mirror its metrics into a hidden <pre>,
- * take the caret rectangles of each token span via Range, and test the
- * pointer against the token's line band. Hovering the token shows what it
- * stands for; nothing here is load-bearing - miss the band and you simply
- * see no tooltip.
+ * Paste-token presentation. A textarea cannot style substrings, so tokens
+ * are painted over: the field's metrics are mirrored into an invisible
+ * <pre>, each token's rendered box is measured with a Range (fixed-position
+ * coordinates, per-line rects for the rare wrapped token), and an opaque
+ * pill of exactly that size covers the raw bracket text. Same math drives
+ * the hover preview underneath. Everything here is cosmetic and
+ * best-effort: a stale box self-heals on the next scroll, resize, or edit.
  */
-function usePasteHover(
+interface TokenBox {
+  token: string;
+  label: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function tokenLabel(token: string): string {
+  const m = /^\[paste#(\d+) (\d+) lines? ([\d.]+(?:B|KB))\]$/.exec(token);
+  if (!m) return token;
+  // tighter than the raw token so the label always fits the pill it covers
+  return `\u29c9 paste#${m[1]} \u00b7 ${m[2]}${m[2] === "1" ? "ln" : "ln"} \u00b7 ${m[3]}`;
+}
+
+function usePasteBlocks(
   areaRef: React.RefObject<HTMLTextAreaElement | null>,
   mirrorRef: React.RefObject<HTMLPreElement | null>,
   text: string,
   store: PasteStore,
 ) {
+  const [boxes, setBoxes] = useState<TokenBox[]>([]);
   const [hover, setHover] = useState<{ token: string; content: string; x: number; y: number } | null>(null);
+
+  const measure = useCallback((): ((from: number, to: number) => DOMRectList | null) | null => {
+    const ta = areaRef.current;
+    const mirror = mirrorRef.current;
+    if (!ta || !mirror) return null;
+    // clone the textarea's text metrics so wrapping and positions match
+    const cs = getComputedStyle(ta);
+    const taRect = ta.getBoundingClientRect();
+    Object.assign(mirror.style, {
+      // fixed, not absolute: the copied coordinates are viewport-based
+      // (getBoundingClientRect), and any positioned ancestor would rebase
+      // an absolute box and silently offset every measurement
+      position: "fixed",
+      left: `${taRect.left}px`,
+      top: `${taRect.top}px`,
+      width: `${taRect.width}px`,
+      boxSizing: "border-box",
+      font: cs.font,
+      lineHeight: cs.lineHeight,
+      letterSpacing: cs.letterSpacing,
+      padding: cs.padding,
+      borderWidth: cs.borderWidth,
+      borderStyle: "solid",
+      whiteSpace: "pre-wrap",
+      wordBreak: cs.wordBreak,
+      margin: "0",
+      // opacity, NOT visibility: hidden elements report zero-size rects
+      opacity: "0",
+      pointerEvents: "none",
+    } as Partial<CSSStyleDeclaration>);
+    mirror.textContent = text;
+    mirror.scrollTop = 0;
+    const node = mirror.firstChild;
+    if (!node) return null;
+    return (from: number, to: number) => {
+      const len = node.textContent?.length ?? 0;
+      const range = document.createRange();
+      range.setStart(node, Math.min(from, len));
+      range.setEnd(node, Math.min(to, len));
+      return range.getClientRects();
+    };
+  }, [areaRef, mirrorRef, text]);
+
+  const relayout = useCallback(() => {
+    const ta = areaRef.current;
+    const ranges = tokenRanges(text);
+    if (!ta || ranges.length === 0) {
+      setBoxes((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const rectFor = measure();
+    if (!rectFor) {
+      setBoxes((prev) => (prev.length ? [] : prev));
+      return;
+    }
+    const scroll = ta.scrollTop;
+    const out: TokenBox[] = [];
+    for (const r of ranges) {
+      const rects = rectFor(r.from, r.to);
+      if (!rects || rects.length === 0) continue;
+      // one pill per visual line; only the first carries the label
+      for (let line = 0; line < rects.length; line++) {
+        const rc = rects[line];
+        out.push({
+          token: r.token,
+          label: line === 0 ? tokenLabel(r.token) : "",
+          left: rc.left,
+          top: rc.top - scroll,
+          width: rc.width,
+          height: rc.height,
+        });
+      }
+    }
+    setBoxes(out);
+  }, [areaRef, measure, text]);
+
+  // repaint chips whenever content, field geometry, or the field's own
+  // scroll changes (before paint, so pills never flash raw text)
+  useLayoutEffect(() => {
+    relayout();
+    const ta = areaRef.current;
+    if (!ta) return;
+    const ro = new ResizeObserver(relayout);
+    ro.observe(ta);
+    return () => ro.disconnect();
+  }, [relayout, areaRef]);
 
   const onMove = useCallback(
     (e: React.MouseEvent<HTMLTextAreaElement>) => {
       const ta = areaRef.current;
-      const mirror = mirrorRef.current;
       const ranges = tokenRanges(text);
-      if (!ta || !mirror || ranges.length === 0) {
+      if (!ta || ranges.length === 0) {
         setHover(null);
         return;
       }
-      // clone the textarea's text metrics so wrapping matches exactly
-      const cs = getComputedStyle(ta);
-      const taRect = ta.getBoundingClientRect();
-      Object.assign(mirror.style, {
-        // fixed, not absolute: the copied coordinates are viewport-based
-        // (getBoundingClientRect), and any positioned ancestor would rebase
-        // an absolute box and silently offset every measurement
-        position: "fixed",
-        left: `${taRect.left}px`,
-        top: `${taRect.top}px`,
-        width: `${taRect.width}px`,
-        boxSizing: "border-box",
-        font: cs.font,
-        lineHeight: cs.lineHeight,
-        letterSpacing: cs.letterSpacing,
-        padding: cs.padding,
-        borderWidth: cs.borderWidth,
-        borderStyle: "solid",
-        whiteSpace: "pre-wrap",
-        wordBreak: cs.wordBreak,
-        margin: "0",
-        // opacity, NOT visibility: hidden elements report zero-range rects,
-        // which silently kills every caret measurement below
-        opacity: "0",
-        pointerEvents: "none",
-      } as Partial<CSSStyleDeclaration>);
-      mirror.textContent = text;
-      mirror.scrollTop = 0;
-      const node = mirror.firstChild;
-      const rectFor = (from: number, to: number): DOMRect | null => {
-        if (!node) return null;
-        const len = node.textContent?.length ?? 0;
-        const range = document.createRange();
-        range.setStart(node, Math.min(from, len));
-        range.setEnd(node, Math.min(to, len));
-        const r = range.getBoundingClientRect();
-        return r.height ? r : null;
-      };
+      const rectFor = measure();
+      if (!rectFor) return;
       const scroll = ta.scrollTop;
       for (const r of ranges) {
-        // the token's own box - one range, multi-line unions included
-        const box = rectFor(r.from, r.to);
-        if (!box) continue;
-        const top = box.top - scroll;
-        const bottom = box.bottom - scroll;
+        const rects = rectFor(r.from, r.to);
+        const first = rects?.[0];
+        const last = rects?.[rects.length - 1];
+        if (!first || !last) continue;
+        const top = first.top - scroll;
+        const bottom = last.bottom - scroll;
         if (e.clientY >= top - 2 && e.clientY <= bottom + 2) {
           const content = store.stash.get(r.token);
           setHover({
@@ -107,7 +175,7 @@ function usePasteHover(
               content === undefined
                 ? "(this block's content is no longer in memory - it will go as the literal text)"
                 : content.length > 2400
-                  ? content.slice(0, 2400) + `\n… [${content.length - 2400} more chars]`
+                  ? content.slice(0, 2400) + `\n\u2026 [${content.length - 2400} more chars]`
                   : content,
             x: Math.min(e.clientX + 14, window.innerWidth - 440),
             y: Math.min(e.clientY + 16, window.innerHeight - 280),
@@ -117,11 +185,16 @@ function usePasteHover(
       }
       setHover(null);
     },
-    [areaRef, mirrorRef, text, store],
+    [areaRef, measure, store, text],
   );
 
   const onLeave = useCallback(() => setHover(null), []);
-  return { hover, onMove, onLeave };
+  const onScroll = useCallback(() => {
+    setHover(null);
+    relayout();
+  }, [relayout]);
+
+  return { boxes, hover, onMove, onLeave, onScroll };
 }
 
 export default function Composer({
@@ -201,7 +274,7 @@ export default function Composer({
   );
 
   const mirrorRef = useRef<HTMLPreElement>(null);
-  const { hover, onMove, onLeave } = usePasteHover(areaRef, mirrorRef, text, pastes.current);
+  const { boxes, hover, onMove, onLeave, onScroll } = usePasteBlocks(areaRef, mirrorRef, text, pastes.current);
 
   /* big pastes collapse to a [paste#N ...] token (pi's trick): one
    * backspace deletes the whole paste instead of scrolling through it */
@@ -348,7 +421,7 @@ export default function Composer({
           onPaste={onPaste}
           onMouseMove={onMove}
           onMouseLeave={onLeave}
-          onScroll={onLeave}
+          onScroll={onScroll}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             /* a paste token is one object: a single Backspace at its end or
@@ -405,13 +478,24 @@ export default function Composer({
       </div>
 
       {hasPasteTokens(text) ? <pre ref={mirrorRef} aria-hidden className="fixed left-0 top-0 m-0 opacity-0" /> : null}
+      {boxes.map((b, i) => (
+        <div
+          key={`${b.token}:${i}`}
+          aria-hidden
+          data-testid="paste-chip"
+          className="pointer-events-none fixed z-40 flex items-center justify-center overflow-hidden rounded-full border border-violet-500/50 bg-white shadow-sm dark:bg-zinc-900"
+          style={{ left: b.left, top: b.top + 1, width: b.width, height: b.height - 2 }}
+        >
+          {b.label ? <span className="mono text-[10px] leading-none whitespace-nowrap text-violet-700 dark:text-violet-300">{b.label}</span> : null}
+        </div>
+      ))}
       {hover ? (
         <div
           data-testid="paste-hover"
           className="fixed z-50 max-h-[260px] w-[420px] max-w-[92vw] overflow-auto rounded-md border border-zinc-300 bg-zinc-50 p-2 shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
           style={{ left: hover.x, top: hover.y }}
         >
-          <div className="meta mb-1">{hover.token}</div>
+          <div className="meta mb-1">{tokenLabel(hover.token)}</div>
           <pre className="mono m-0 whitespace-pre-wrap break-words text-[10.5px] leading-snug">{hover.content}</pre>
         </div>
       ) : null}
