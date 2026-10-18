@@ -151,8 +151,11 @@ export class CommandExecutor {
       return;
     }
     this.sendStatusSafe(frame.command_id, "executing", null);
-    // Idle: plain delivery. Busy: queue as follow-up (contract rule).
-    const deliverAs = this.deps.lifecycle.isBusy() ? "followUp" : undefined;
+    // Idle: plain delivery. Busy: the sender chooses - steer injects into
+    // the running generation, follow-up (the default) queues behind it.
+    // Unknown or absent intent stays follow-up, matching older senders.
+    const wanted = (frame.payload as { deliver_as?: unknown }).deliver_as;
+    const deliverAs = this.deps.lifecycle.isBusy() ? (wanted === "steer" ? "steer" as const : ("followUp" as const)) : undefined;
     this.deps.lifecycle.markRemotePrompt(frame.command_id);
     pi.sendUserMessage(text, deliverAs ? { deliverAs } : undefined);
     // (busy prompts need no queue notice here: pi's input event fires for

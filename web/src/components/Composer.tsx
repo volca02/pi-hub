@@ -212,6 +212,12 @@ export default function Composer({
 }) {
   const [text, setText] = useState(() => readDraft(session.id));
   const pastes = useRef(createPasteStore());
+  /* how a send behaves while Pi is generating: inject into the current
+     generation (steer) or line up behind it (queue). pi owns both
+     mechanisms; the hub only ever names the intent */
+  const [busyMode, setBusyMode] = useState<"follow_up" | "steer">(() =>
+    localStorage.getItem("pi-hub:busy-mode") === "steer" ? "steer" : "follow_up",
+  );
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
@@ -269,8 +275,17 @@ export default function Composer({
   const submit = useCallback(
     // paste-block tokens expand back to their stashed originals here and
     // only here - everything above this line treats the token as the text
-    (body: string) => void post("prompt", { text: expandPastes(body, pastes.current) }, true),
-    [post],
+    (body: string) =>
+      void post(
+        "prompt",
+        {
+          text: expandPastes(body, pastes.current),
+          // intent is only meaningful while generating; omit otherwise
+          ...(session.busy && busyMode === "steer" ? { deliver_as: "steer" } : {}),
+        },
+        true,
+      ),
+    [post, session.busy, busyMode],
   );
 
   const mirrorRef = useRef<HTMLPreElement>(null);
@@ -460,6 +475,40 @@ export default function Composer({
             }
           }}
         />
+        {session.busy && canPrompt ? (
+          <div
+            className="flex shrink-0 items-center gap-0.5 self-stretch overflow-hidden rounded-md border border-zinc-300 dark:border-zinc-700"
+            role="radiogroup"
+            aria-label="Behavior while Pi is generating"
+          >
+            {(
+              [
+                ["follow_up", "queue", "Queue: runs after the current generation finishes"],
+                ["steer", "steer", "Steer: injected into the current generation immediately"],
+              ] as const
+            ).map(([mode, label, tip]) => (
+              <button
+                key={mode}
+                type="button"
+                title={tip}
+                aria-checked={busyMode === mode}
+                role="radio"
+                onClick={() => {
+                  setBusyMode(mode);
+                  localStorage.setItem("pi-hub:busy-mode", mode);
+                }}
+                className={cx(
+                  "mono px-2 text-[10px] transition-colors",
+                  busyMode === mode
+                    ? "bg-violet-500/15 text-violet-700 dark:text-violet-300"
+                    : "text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <Button
           variant="primary"
           className="shrink-0"
@@ -467,7 +516,9 @@ export default function Composer({
           tooltip={
             canPrompt
               ? session.busy
-                ? "Pi is generating — this will queue and run when it is free"
+                ? busyMode === "steer"
+                  ? "Pi is generating — this will steer the current generation"
+                  : "Pi is generating — this will queue and run when it is free"
                 : "Send to Pi"
               : "Runtime does not advertise the prompt capability"
           }

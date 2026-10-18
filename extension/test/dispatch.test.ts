@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Dispatch } from "../src/dispatch.ts";
+import { CommandExecutor, Dispatch } from "../src/dispatch.ts";
 import type { CommandExecuteFrame } from "../src/protocol.ts";
 
 function frame(over: Partial<CommandExecuteFrame> = {}): CommandExecuteFrame {
@@ -70,4 +70,34 @@ test("payload validation: prompt needs text, set_thinking needs level", () => {
 test("missing current session rejects every command (never switch to satisfy)", () => {
   const d = new Dispatch();
   expect(d.validate(frame(), { ...vctx, nativeSessionId: "" }).ok).toBe(false);
+});
+
+test("busy prompts honor deliver_as: steer injects, absent queues behind", async () => {
+  const sent: Array<{ text: string; opts: unknown }> = [];
+  const executor = (busy: boolean) =>
+    new CommandExecutor({
+      pi: {
+        sendUserMessage: (text: string, opts?: unknown) => sent.push({ text, opts }),
+        interrupt: () => {},
+        compact: async () => {},
+        setThinkingLevel: () => {},
+        getThinkingLevel: () => "off",
+        getSessionName: () => undefined,
+      } as never,
+      lifecycle: {
+        getCurrentCtx: () => null,
+        markRemotePrompt: () => {},
+        isBusy: () => busy,
+        runtimeId: "rt_1",
+      } as never,
+      sendStatus: () => {},
+    });
+  await executor(true).execute(frame({ payload: { text: "left" } }));
+  expect(sent[0].opts).toEqual({ deliverAs: "followUp" });
+  await executor(true).execute(frame({ payload: { text: "now", deliver_as: "steer" } }));
+  expect(sent[1].opts).toEqual({ deliverAs: "steer" });
+  await executor(true).execute(frame({ payload: { text: "huh", deliver_as: "banana" } }));
+  expect(sent[2].opts).toEqual({ deliverAs: "followUp" }); // unknown intent degrades to the old contract
+  await executor(false).execute(frame({ payload: { text: "hi", deliver_as: "steer" } }));
+  expect(sent[3].opts).toBeUndefined(); // idle: nothing to steer
 });

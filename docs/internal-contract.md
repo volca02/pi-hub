@@ -116,6 +116,9 @@ Server dedup rule: `message.end`/`tool.end` upsert by `(session_id, runtime_id)`
 { "v":1, "type":"command.execute", "command_id":"cmd_..",
   "target": { "installation_id":"inst_..", "native_session_id":"…", "runtime_id":"rt_.." },
   "command":"prompt", "payload":{"text":"…"} }
+  // prompt payload may carry "deliver_as":"steer" - while generating, the
+  // agent injects the text into the running generation instead of queueing
+  // it as a follow-up. Absent or unknown values queue (the old contract).
 
 { "v":1, "type":"snapshot.request", "reason":"gap"|"cold" }     // asks extension to send history.snapshot ASAP
 ```
