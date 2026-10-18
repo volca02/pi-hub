@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { api, errMsg } from "../lib/api";
 import { SubagentPeek } from "./SubagentPeek";
 import { navigate } from "../lib/router";
-import { buildTranscript, transcriptText } from "../lib/transcript";
+import { buildTranscript, liveAfter, transcriptText } from "../lib/transcript";
 import { Markdown } from "./Markdown";
 import type { Transcript, TranscriptItem } from "../lib/transcript";
 import type { Command, EventRow, SessionSummary, SlashCommand } from "../types";
@@ -124,6 +124,13 @@ export default function Conversation({
         if (!alive) return;
         const events = Array.isArray(res?.events) ? res.events : [];
         setLoaded({ events, hasMore: res.has_more ?? events.length >= PAGE });
+        /* frames that streamed in DURING the fetch now exist inside the
+           window too - drop the streamed copies (see liveAfter) */
+        const lastId = events.length ? events[events.length - 1].id : null;
+        setLive((prev) => {
+          const next = liveAfter(prev, lastId);
+          return next.length === prev.length ? prev : next;
+        });
       })
       .catch((e: unknown) => alive && setError(errMsg(e)))
       .finally(() => alive && setLoading(false));

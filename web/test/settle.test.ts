@@ -94,3 +94,16 @@ test("legacy user.queued chips: render, consume on echo, suppressed by agent.que
   ]);
   expect(t2.items.filter((i) => i.kind === "user.queued").length).toBe(0);
 });
+
+test("refetch trims streamed copies: live items at/below the window ceiling die, newer stay", () => {
+  const streamed = [row(10, "message.end", { message_id: "m1", role: "assistant", text: "hi" }),
+                    row(12, "message.end", { message_id: "m2", role: "assistant", text: "again" })];
+  // window refetched after a chain reinit: same content persisted as fresh
+  // ids up to 20 -> both streamed rows are stale copies
+  expect(liveAfter(streamed, 20).length).toBe(0);
+  // nothing persisted yet (empty window): keep everything
+  expect(liveAfter(streamed, null)).toEqual(streamed);
+  // a frame arrived mid-refetch beyond the ceiling: it stays live
+  const newer = [...streamed, row(25, "message.start", { message_id: "m3", role: "assistant" })];
+  expect(liveAfter(newer, 20).map((e) => e.id)).toEqual([25]);
+});

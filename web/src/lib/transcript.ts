@@ -452,3 +452,14 @@ export function transcriptText(item: TranscriptItem): string {
     .map((b) => b.text)
     .join("");
 }
+
+/* A refetched window is the truth-sync point: every event row it contains
+   already carries its final, possibly chain-replaced, form - and its row ids
+   are the newest persisted ids (ids ascend globally). A streamed live item at
+   or below that ceiling is therefore superseded content under a stale id:
+   keeping it is the doubling bug every chain reinit exposed. Live items above
+   the ceiling arrived mid-refetch and are genuinely new - they stay. */
+export function liveAfter(live: EventRow[], lastLoadedId: number | null): EventRow[] {
+  if (lastLoadedId == null) return live;
+  return live.filter((e) => e.id > lastLoadedId);
+}
