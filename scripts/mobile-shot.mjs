@@ -115,8 +115,14 @@ if (process.env.CLICK) {
     await evalj(`(async () => {
       const sleep = (ms) => new Promise(r => setTimeout(r, ms));
       for (let i = 0; i < 30; i++) {
-        const b = [...document.querySelectorAll('button, summary, [role="button"]')].find(x => x.textContent.includes(${JSON.stringify(process.env.CLICK)}));
-        if (b) { b.click(); await sleep(600); return 'clicked'; }
+        const want = ${JSON.stringify(process.env.CLICK)};
+        const b = [...document.querySelectorAll('button, summary, [role="button"]')].find(
+          (x) =>
+            x.textContent.includes(want) ||
+            (x.getAttribute('title') || '').includes(want) ||
+            (x.getAttribute('aria-label') || '').includes(want),
+        );
+        if (b) { b.click(); await sleep(120); const t = b.getAttribute('title'); await sleep(480); return 'clicked title=' + t; }
         await sleep(100);
       }
       return 'button-not-found';

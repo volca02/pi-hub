@@ -1,4 +1,5 @@
 import type { JSX } from "react";
+import { CopyButton } from "./ui";
 import { useMemo } from "react";
 import type { Block, Inline, ListItem } from "../lib/markdown";
 import { parseMarkdown } from "../lib/markdown";
@@ -15,19 +16,32 @@ import { DiffView } from "./DiffView";
 
 function CodeBlock({ code, lang }: { code: string; lang?: string }) {
   const html = useMemo(() => highlight(code, lang), [code, lang]);
+  /* sits ABOVE the block, never over it: overlay positions collide with
+     wrapped code lines no matter the padding */
+  const copy = (
+    <div className="flex h-5 justify-end opacity-100 md:opacity-0 md:group-hover:opacity-100">
+      <CopyButton text={code} />
+    </div>
+  );
   if (lang === "diff" || looksLikeDiff(code)) {
     return (
-      <DiffView
-        text={code}
-        className="my-1.5 rounded border border-zinc-200 p-2 dark:border-zinc-800"
-      />
+      <div className="group">
+        {copy}
+        <DiffView
+          text={code}
+          className="my-1.5 rounded border border-zinc-200 p-2 dark:border-zinc-800"
+        />
+      </div>
     );
   }
   return (
-    <pre className="my-1.5 rounded border border-zinc-200 bg-zinc-100 p-2 text-[12px] leading-snug dark:border-zinc-800 dark:bg-zinc-950/80">
-      {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}
-      {lang ? <span className="meta float-right">{lang}</span> : null}
-    </pre>
+    <div className="group">
+      {copy}
+      <pre className="my-1.5 rounded border border-zinc-200 bg-zinc-100 p-2 text-[12px] leading-snug dark:border-zinc-800 dark:bg-zinc-950/80">
+        {html ? <code dangerouslySetInnerHTML={{ __html: html }} /> : <code>{code}</code>}
+        {lang ? <span className="meta float-right">{lang}</span> : null}
+      </pre>
+    </div>
   );
 }
 

@@ -1,6 +1,7 @@
 import {
   useEffect,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
@@ -321,28 +322,61 @@ export function Collapsible({
 
 /* --------------------------------- Copy --------------------------------- */
 
-export function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+export function CopyButton({ text, label }: { text: string; label?: string }) {
+  const [state, setState] = useState<"idle" | "ok" | "bad">("idle");
+  const copy = async () => {
+    let ok = true;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      /* http origins (dev hub, LAN) have no async clipboard: classic path */
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand("copy");
+        ta.remove();
+      } catch {
+        ok = false;
+      }
+    }
+    setState(ok ? "ok" : "bad");
+    window.setTimeout(() => setState("idle"), 1200);
+  };
+  const mark = state === "ok" ? "\u2713" : state === "bad" ? "\u2717" : null;
+  /* labeled callers keep the old button face; bare usage is a corner icon */
+  if (label) {
+    return (
+      <Button size="sm" variant="ghost" onClick={copy} tooltip="Copy to clipboard">
+        {mark ?? label}
+      </Button>
+    );
+  }
   return (
-    <Button
-      size="sm"
-      variant="ghost"
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(text);
-        } catch {
-          /* clipboard may be unavailable on http origins */
-        }
-      }}
-      tooltip="Copy to clipboard"
+    <button
+      type="button"
+      onClick={copy}
+      title={state === "ok" ? "copied" : state === "bad" ? "copy failed" : "copy to clipboard"}
+      aria-label="copy to clipboard"
+      className="flex size-5 items-center justify-center rounded border border-zinc-300/70 bg-white/80 text-[10px] leading-none text-zinc-500 backdrop-blur hover:text-zinc-800 dark:border-zinc-700/70 dark:bg-zinc-900/80 dark:text-zinc-400 dark:hover:text-zinc-200"
     >
-      {label}
-    </Button>
+      {mark ?? <Icon kind="copy" className="size-3" />}
+    </button>
   );
 }
 
 /* one stroke style for every transcript symbol: pi, people, thinking, tools,
    queue. 24-unit viewBox, currentColor, no fills — sized via className. */
 const ICON_PATHS: Record<string, ReactNode> = {
+  copy: (
+    <>
+      <rect x="9" y="9" width="10.5" height="10.5" rx="2" />
+      <path d="M5 15V5.5A1.5 1.5 0 0 1 6.5 4H15" />
+    </>
+  ),
   pi: (
     <>
       <path d="M4 5.5h16" />
