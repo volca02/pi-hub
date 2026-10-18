@@ -8,6 +8,7 @@ pub mod db;
 pub mod dispatch;
 pub mod error;
 pub mod events;
+pub mod gauge;
 pub mod fanout;
 pub mod http;
 pub mod model;

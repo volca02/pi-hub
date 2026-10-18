@@ -77,6 +77,21 @@ All frames JSON objects with `"v":1` and `"type"`. Server→agent close 4401 bad
   "status":"executing", "error":null }   // acknowledged|executing|completed|failed|unknown
 ```
 
+**Gauge frames (sync v3).** Gauges are stamped latest-state signals, not
+history: `{"v":1,"type":"gauge","runtime_id":…,"session":{"native_id":…},
+"key":"busy"|"queue","stamp":<int>,"payload":{…}}`. Rules, enforced by one
+engine (`server/src/gauge.rs`) shared by the legacy event-shaped paths:
+stamps MUST be integers (non-numeric is rejected with the socket kept alive -
+bug50 began as a TEXT stamp); LWW compares stamps only, ties take newest
+arrival; presence-class gauges (busy) are cleared at boot and at detach, and
+the extension re-publishes presence on every fresh connection; only
+server-known keys apply (unknown keys drop). Effects project onto the legacy
+`sessions.busy*/queue_*` columns, which remain the reader interface this
+release. Exactly one `agent.queue` event row may exist per session - rows at
+or below the live stamp survive alone (a gauge leaves no sediment trail).
+`agent.state`/`agent.queue` event frames still work and enter the same
+engine; new bundles should prefer gauge frames (no event row is written).
+
 Event kinds (in `event.kind`), class in parens:
 - `message.start` (intermediate) `{message_id, role:"user"|"assistant"}`
 - `message.delta` (intermediate) `{message_id, block:"text"|"thinking", text}` — coalesced pieces may contain `\n`-joined fragments

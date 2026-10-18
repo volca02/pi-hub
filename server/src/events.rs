@@ -434,18 +434,15 @@ pub async fn ingest_event(
     // (only the chain path stamped the gauge). Stamps are optional here -
     // absent ones fall back to receive time.
     if kind == "agent.state" {
-        let busy = payload.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
-        let stamp = payload.get("stamp").and_then(|v| v.as_i64()).unwrap_or_else(now_ms);
-        sqlx::query(
-            "UPDATE sessions SET busy = ?1, busy_stamp = ?2
-              WHERE id = ?3 AND (busy_stamp IS NULL OR busy_stamp < ?2)",
-        )
-        .bind(busy as i64)
-        .bind(stamp)
-        .bind(&session_id)
-        .execute(pool)
-        .await
-        .ok();
+        // v3: one gauge engine, one LWW rule. Absent stamps default to live
+        // receive time (old bundles); NON-numeric stamps are rejected - the
+        // bug50 wedge began with exactly that payload.
+        let stamp = payload.get("stamp");
+        if stamp.is_none() {
+            crate::gauge::set_gauge(pool, &session_id, "busy", Some(&now_ms().into()), &payload).await;
+        } else {
+            crate::gauge::set_gauge(pool, &session_id, "busy", Some(stamp.unwrap()), &payload).await;
+        }
     }
     if kind == "agent.queue" {
         save_queue_gauge(pool, &session_id, &payload).await;
@@ -515,6 +512,9 @@ pub async fn ingest_event(
         if matches!(class, EventClass::Canonical) || kind == "session.meta" {
             broadcast_session(st, &session_id).await;
         }
+    }
+    if kind == "agent.queue" {
+        coalesce_queue_rows(pool, &session_id).await;
     }
     Ok(out.last_seq)
 }
@@ -937,16 +937,32 @@ pub async fn auto_archive(pool: &SqlitePool, days: i64) {
 /// pi drains its queue while settling, so queued text on an idle session is
 /// stale by definition.
 async fn save_queue_gauge(pool: &SqlitePool, session_id: &str, payload: &Value) {
-    let stamp = payload
-        .get("stamp")
-        .and_then(|v| v.as_i64())
-        .unwrap_or_else(crate::db::now_ms);
+    crate::gauge::set_gauge(pool, session_id, "queue", payload.get("stamp"), payload).await;
+}
+
+/// v3: exactly one agent.queue row survives per session - the newest stamp,
+/// ties to the newest row. A gauge does not leave a sediment trail; a
+/// transcript that renders a digest the engine already replaced is how the
+/// #51 class of bugs reaches the user. Run AFTER the row for this frame was
+/// stored, or the incoming row outruns its own sweep.
+pub async fn coalesce_queue_rows(pool: &SqlitePool, session_id: &str) {
     let _ = sqlx::query(
-        "UPDATE sessions SET queue_json = ?1, queue_stamp = ?2
-          WHERE id = ?3 AND (queue_stamp IS NULL OR queue_stamp <= ?2)",
+        "DELETE FROM session_events
+          WHERE session_id = ?1 AND kind = 'agent.queue'
+            AND (
+              -- below the live gauge stamp: a digest the engine already
+              -- replaced (including rows an arrival-ordering supersede just
+              -- wrote over the good one)
+              (json_extract(payload, '$.stamp') IS NOT NULL
+                AND json_extract(payload, '$.stamp')
+                    < coalesce((SELECT queue_stamp FROM sessions WHERE id = ?1), -1))
+              -- or simply surplus: only the newest-stamp row renders
+              OR id <> (SELECT id FROM session_events
+                          WHERE session_id = ?1 AND kind = 'agent.queue'
+                          ORDER BY coalesce(json_extract(payload, '$.stamp'), -1) DESC, id DESC
+                          LIMIT 1)
+            )",
     )
-    .bind(payload.to_string())
-    .bind(stamp)
     .bind(session_id)
     .execute(pool)
     .await;
@@ -1066,18 +1082,10 @@ pub async fn ingest_event_chain(
     // Presence is stamped and authoritative: latest stamp wins regardless of
     // delivery order (the old row-order guess is what made the web badge lie).
     if kind == "agent.state" {
-        let busy = payload.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
-        if let Some(stamp) = payload.get("stamp").and_then(|v| v.as_i64()) {
-            sqlx::query(
-                "UPDATE sessions SET busy = ?1, busy_stamp = ?2
-                  WHERE id = ?3 AND (busy_stamp IS NULL OR busy_stamp < ?2)",
-            )
-            .bind(busy as i64)
-            .bind(stamp)
-            .bind(&session_id)
-            .execute(pool)
-            .await
-            .ok();
+        // Chain-replayed presence must carry its original stamp: replayed
+        // entries without one stay inert rather than outranking live state.
+        if let Some(stamp) = payload.get("stamp") {
+            crate::gauge::set_gauge(pool, &session_id, "busy", Some(stamp), &payload).await;
         }
     }
 
@@ -1160,6 +1168,9 @@ pub async fn ingest_event_chain(
         if matches!(class, EventClass::Canonical) || kind == "session.meta" {
             broadcast_session(st, &session_id).await;
         }
+    }
+    if kind == "agent.queue" {
+        coalesce_queue_rows(pool, &session_id).await;
     }
     Ok(frame.seq)
 }

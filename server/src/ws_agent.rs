@@ -495,6 +495,29 @@ async fn handle_text(
         Err(_) => return false,
     };
     match frame.kind.as_str() {
+        // v3: gauges are their own frame, not smuggled event kinds. No event
+        // row: a gauge is not history, and persisting it as one is how
+        // "stale last write" resurfaced as transcript content (bug42 class).
+        "gauge" => {
+            let Ok(g) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+            if g["runtime_id"] != runtime_id {
+                return false;
+            }
+            let native = g.get("session").and_then(|s| s.get("native_id")).and_then(Value::as_str);
+            let Some(native) = native else { return false };
+            let Some(sid) = session_for_native(st, installation_id, native).await else {
+                tracing::debug!(runtime_id, native, "gauge for unknown session dropped");
+                return false;
+            };
+            let key = g["key"].as_str().unwrap_or("");
+            let stamp = g.get("stamp");
+            let payload = g.get("payload").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+            if crate::gauge::set_gauge(&st.pool, &sid, key, stamp, &payload).await {
+                // Same browser effect presence had: summary broadcast feeds
+                // the busy badge and the attention edge detector.
+                crate::http::broadcast_session(st, &sid).await;
+            }
+        }
         "event" => match serde_json::from_str::<EventIn>(text) {
             Ok(ev) if ev.runtime_id == runtime_id => {
                 let ingest = if chain_mode {
@@ -836,6 +859,9 @@ async fn finish(
         .await
         .unwrap_or_default();
         for (sid, native) in &sessions {
+            // v3: presence is a live signal - the gauge dies with the
+            // connection that published it (no frozen "generating" ghosts).
+            crate::gauge::clear_presence(&st.pool, sid).await;
             let _ = crate::events::set_session_active(&st.pool, &key.installation_id, native, None).await;
             crate::http::broadcast_session(st, sid).await;
         }

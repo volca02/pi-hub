@@ -112,6 +112,12 @@ pub async fn connect(database_url: &str, max_size: u32) -> Result<SqlitePool, Ap
     .execute(&pool)
     .await
     .ok();
+    // v3: presence gauges die with the process. The gauges table is the
+    // truth; the busy=0 UPDATE below is its legacy projection.
+    sqlx::query("DELETE FROM gauges WHERE class = 'presence'")
+        .execute(&pool)
+        .await
+        .ok();
     // busy is live presence, not history: nothing is generating before the
     // first connection, and reconnecting agents re-publish their state.
     sqlx::query("UPDATE sessions SET busy = 0")

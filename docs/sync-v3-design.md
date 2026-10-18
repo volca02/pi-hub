@@ -1,7 +1,9 @@
 # Sync v3: every signal has a kind, a clock, and a degrade rule
 
-Date: 2026-10-18. Status: PROPOSED - implementation only after this doc is
-agreed. Builds on `sync-diff-design.md` (the git model, implemented as chain
+Date: 2026-10-18. Status: SERVER IMPLEMENTED (gauge engine, gauge frames,
+presence lifecycle, queue coalescing - see `tests/sync_v3.rs` for the
+executable version of the checklist). Legacy vocabulary stays accepted;
+extension and browser migrate in the next releases. Builds on `sync-diff-design.md` (the git model, implemented as chain
 v2); v3 does not replace the chain, it finishes the job by giving every other
 signal the same explicitness. Read `sync-diff-design.md` first.
 
@@ -110,9 +112,18 @@ converges to nobody; that is correct, not a gap.
 
 ## Agree checklist (before implementation starts)
 
-- [ ] hint rule adopted: no signal ships as a hint unless history/gauges
-      already carry its information.
-- [ ] gauges get their own frame + table; sessions' busy/queue columns
-      become views over it during a transition release.
-- [ ] browser reconnect = refetch + gauge replay, codified in the contract.
-- [ ] transition release accepts both class vocabularies, then hard-cuts.
+- [x] hint rule adopted for the one gauge that violated it: `agent.queue`
+      rows below the live gauge stamp are deleted at ingest - no signal
+      survives solely as a hint. (Remaining hints: deltas/tool.update, which
+      history reconstructs.)
+- [x] gauges got their own frame (`type:"gauge"`) + `gauges` table with an
+      integer-stamp CHECK; busy/queue columns are maintained as projections.
+      `gauge::snapshot()` is the future `GET .../gauges` shape.
+- [x] browser reconnect = refetch + summary(broadcast) replay, codified in
+      the contract; agent side: presence re-publish on every fresh connection
+      (already shipped) now actually lands, because boot/detach clear the
+      gauges it re-publishes into.
+- [x] transition decision refined in implementation: class is derived
+      server-side from `kind` (a client-declared class was never trusted),
+      so no `kind_class` vocabulary ships - clients send the right frame
+      type (`event` vs `gauge`) instead of asserting what it is.
