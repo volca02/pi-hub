@@ -300,6 +300,29 @@ export default function Composer({
   const mirrorRef = useRef<HTMLPreElement>(null);
   const { boxes, hover, onMove, onLeave, onScroll } = usePasteBlocks(areaRef, mirrorRef, text, pastes.current);
 
+  /* Alt visibly flips the send button between its two busy meanings -
+     Steer and Queue - so the modifier is never a leap of faith. Tracked at
+     the document level (the key is pressed regardless of focus), and
+     released on window blur so an alt-tab never strands the label */
+  const [altDown, setAltDown] = useState(false);
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (e.key === "Alt") setAltDown(true);
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.key === "Alt") setAltDown(false);
+    };
+    const off = () => setAltDown(false);
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+
   /* big pastes collapse to a [paste#N ...] token (pi's trick): one
    * backspace deletes the whole paste instead of scrolling through it */
   const onPaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -494,18 +517,20 @@ export default function Composer({
         />
         <Button
           variant="primary"
-          className="shrink-0"
+          className="shrink-0 justify-center text-center min-w-[68px]"
           disabled={sending || !text.trim() || !canPrompt}
           tooltip={
             canPrompt
               ? session.busy
-                ? "Pi is generating - send steers the current generation; Alt+Enter or Alt+click queues it as a follow-up"
+                ? altDown
+                  ? "Queue: runs after the current generation finishes"
+                  : "Steer: injected into the current generation. Hold Alt to queue as a follow-up instead"
                 : "Send to Pi"
               : "Runtime does not advertise the prompt capability"
           }
           onClick={(e) => submit(text, e.altKey ? "follow_up" : "steer")}
         >
-          {sending ? <Spinner /> : null} Send
+          {sending ? <Spinner /> : null} {session.busy ? (altDown ? "Queue" : "Steer") : "Send"}
         </Button>
       </div>
 
