@@ -16,7 +16,7 @@
  */
 
 import type { SessionEntryT, AgentMessageT } from "./pi-shim.js";
-import { roleOf, textOf, thinkingOf, truncate } from "./events.ts";
+import { capArgsJson, roleOf, textOf, thinkingOf, truncate } from "./events.ts";
 
 const MAX_TEXT = 8 * 1024; // match the live message.end cap: same view either way
 const MAX_OUTPUT = 16 * 1024; // match the live tool.end cap
@@ -99,7 +99,7 @@ export function mapEntry(e: SessionEntryT, toolArgs?: Map<string, string>): Chai
         ts_ms: tsMs(m.timestamp),
       };
       const args = tcId ? toolArgs?.get(tcId) : undefined;
-      if (typeof args === "string" && args) payload.args = truncate(args, MAX_TEXT);
+      if (typeof args === "string" && args) payload.args = capArgsJson(args, MAX_TEXT);
       // durable Agent cards keep the child join key (SubagentPeek after reload)
       const det = (tr as { details?: { agentId?: unknown } }).details;
       if (tr.toolName === "Agent" && typeof det?.agentId === "string" && det.agentId) {

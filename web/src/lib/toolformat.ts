@@ -77,7 +77,10 @@ function parseArgs(args: string): Record<string, unknown> | null {
     const v = JSON.parse(args);
     return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
-    return null;
+    // truncated-bytes rows from older bundles arrive as invalid JSON; the
+    // raw head under the keys every summarizer reads beats an empty "?" card
+    const head = args.slice(0, 240);
+    return { command: head, path: head, pattern: head, text: head };
   }
 }
 

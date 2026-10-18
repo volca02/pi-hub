@@ -22,6 +22,40 @@ export function truncate(s: string, max: number): string {
   return s.slice(0, max) + "...[truncated]";
 }
 
+/**
+ * Fit serialized tool args under a byte budget WITHOUT corrupting them.
+ * A raw slice turns the JSON string invalid, and every consumer's parse
+ * then falls back to "?" - a heredoc-heavy bash card rendered as "$ ?".
+ * Shrink string fields in place instead: the result stays valid JSON and
+ * every field keeps a (truncated) value.
+ */
+export function capArgsJson(raw: string, max: number): string {
+  if (raw.length <= max) return raw;
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    const shrink = (n: number) => {
+      for (const [k, v] of Object.entries(obj))
+        if (typeof v === "string" && v.length > n) obj[k] = v.slice(0, n) + "...[truncated]";
+    };
+    for (const budget of [2000, 500, 100, 24]) {
+      shrink(budget);
+      const fitted = JSON.stringify(obj);
+      if (fitted.length <= max) return fitted;
+    }
+    // last resort: keys with tiny heads always fit, and stay honest about it
+    return JSON.stringify(
+      Object.fromEntries(
+        Object.entries(obj).map(([k, v]) => [
+          k,
+          typeof v === "string" ? v.slice(0, 8) + "…[truncated]" : Array.isArray(v) ? "[array]" : v && typeof v === "object" ? "{object}" : v,
+        ]),
+      ),
+    );
+  } catch {
+    return raw.slice(0, max);
+  }
+}
+
 export function textOf(content: unknown): string {
   try {
     if (typeof content === "string") return content;
@@ -379,7 +413,7 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
         tool_call_id: String(event.toolCallId ?? ""),
         message_id: index.messageIdFor(String(event.toolCallId ?? "")),
         name: String(event.toolName ?? "tool"),
-        args: truncate(args, MAX_ARGS_BYTES),
+        args: capArgsJson(args, MAX_ARGS_BYTES),
       });
     }),
   );
