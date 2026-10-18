@@ -5,10 +5,12 @@ import {
   expandPastes,
   hasPasteTokens,
   pasteToken,
+  tokenRanges,
   shouldBlockPaste,
   wholeTokenDeletion,
 } from "../lib/pastes";
 import { readDraft, writeDraft } from "../lib/util";
+import type { PasteStore } from "../lib/pastes";
 import type { Command, SessionSummary, SlashCommand } from "../types";
 import { Button, SessionStateGlyph, Spinner, Textarea, cx } from "./ui";
 
@@ -26,6 +28,101 @@ const HUB_COMMANDS: Array<SlashCommand & { capability: string; kind: "interrupt"
 ];
 
 const idem = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+/**
+ * Hover preview for paste tokens. A textarea cannot report "the mouse is
+ * over characters 12..38", so we mirror its metrics into a hidden <pre>,
+ * take the caret rectangles of each token span via Range, and test the
+ * pointer against the token's line band. Hovering the token shows what it
+ * stands for; nothing here is load-bearing - miss the band and you simply
+ * see no tooltip.
+ */
+function usePasteHover(
+  areaRef: React.RefObject<HTMLTextAreaElement | null>,
+  mirrorRef: React.RefObject<HTMLPreElement | null>,
+  text: string,
+  store: PasteStore,
+) {
+  const [hover, setHover] = useState<{ token: string; content: string; x: number; y: number } | null>(null);
+
+  const onMove = useCallback(
+    (e: React.MouseEvent<HTMLTextAreaElement>) => {
+      const ta = areaRef.current;
+      const mirror = mirrorRef.current;
+      const ranges = tokenRanges(text);
+      if (!ta || !mirror || ranges.length === 0) {
+        setHover(null);
+        return;
+      }
+      // clone the textarea's text metrics so wrapping matches exactly
+      const cs = getComputedStyle(ta);
+      const taRect = ta.getBoundingClientRect();
+      Object.assign(mirror.style, {
+        // fixed, not absolute: the copied coordinates are viewport-based
+        // (getBoundingClientRect), and any positioned ancestor would rebase
+        // an absolute box and silently offset every measurement
+        position: "fixed",
+        left: `${taRect.left}px`,
+        top: `${taRect.top}px`,
+        width: `${taRect.width}px`,
+        boxSizing: "border-box",
+        font: cs.font,
+        lineHeight: cs.lineHeight,
+        letterSpacing: cs.letterSpacing,
+        padding: cs.padding,
+        borderWidth: cs.borderWidth,
+        borderStyle: "solid",
+        whiteSpace: "pre-wrap",
+        wordBreak: cs.wordBreak,
+        margin: "0",
+        // opacity, NOT visibility: hidden elements report zero-range rects,
+        // which silently kills every caret measurement below
+        opacity: "0",
+        pointerEvents: "none",
+      } as Partial<CSSStyleDeclaration>);
+      mirror.textContent = text;
+      mirror.scrollTop = 0;
+      const node = mirror.firstChild;
+      const rectFor = (from: number, to: number): DOMRect | null => {
+        if (!node) return null;
+        const len = node.textContent?.length ?? 0;
+        const range = document.createRange();
+        range.setStart(node, Math.min(from, len));
+        range.setEnd(node, Math.min(to, len));
+        const r = range.getBoundingClientRect();
+        return r.height ? r : null;
+      };
+      const scroll = ta.scrollTop;
+      for (const r of ranges) {
+        // the token's own box - one range, multi-line unions included
+        const box = rectFor(r.from, r.to);
+        if (!box) continue;
+        const top = box.top - scroll;
+        const bottom = box.bottom - scroll;
+        if (e.clientY >= top - 2 && e.clientY <= bottom + 2) {
+          const content = store.stash.get(r.token);
+          setHover({
+            token: r.token,
+            content:
+              content === undefined
+                ? "(this block's content is no longer in memory - it will go as the literal text)"
+                : content.length > 2400
+                  ? content.slice(0, 2400) + `\n… [${content.length - 2400} more chars]`
+                  : content,
+            x: Math.min(e.clientX + 14, window.innerWidth - 440),
+            y: Math.min(e.clientY + 16, window.innerHeight - 280),
+          });
+          return;
+        }
+      }
+      setHover(null);
+    },
+    [areaRef, mirrorRef, text, store],
+  );
+
+  const onLeave = useCallback(() => setHover(null), []);
+  return { hover, onMove, onLeave };
+}
 
 export default function Composer({
   session,
@@ -102,6 +199,9 @@ export default function Composer({
     (body: string) => void post("prompt", { text: expandPastes(body, pastes.current) }, true),
     [post],
   );
+
+  const mirrorRef = useRef<HTMLPreElement>(null);
+  const { hover, onMove, onLeave } = usePasteHover(areaRef, mirrorRef, text, pastes.current);
 
   /* big pastes collapse to a [paste#N ...] token (pi's trick): one
    * backspace deletes the whole paste instead of scrolling through it */
@@ -246,6 +346,9 @@ export default function Composer({
           }
           disabled={!canPrompt}
           onPaste={onPaste}
+          onMouseMove={onMove}
+          onMouseLeave={onLeave}
+          onScroll={onLeave}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
             /* a paste token is one object: a single Backspace at its end or
@@ -300,6 +403,18 @@ export default function Composer({
           {sending ? <Spinner /> : null} Send
         </Button>
       </div>
+
+      {hasPasteTokens(text) ? <pre ref={mirrorRef} aria-hidden className="fixed left-0 top-0 m-0 opacity-0" /> : null}
+      {hover ? (
+        <div
+          data-testid="paste-hover"
+          className="fixed z-50 max-h-[260px] w-[420px] max-w-[92vw] overflow-auto rounded-md border border-zinc-300 bg-zinc-50 p-2 shadow-xl dark:border-zinc-700 dark:bg-zinc-900"
+          style={{ left: hover.x, top: hover.y }}
+        >
+          <div className="meta mb-1">{hover.token}</div>
+          <pre className="mono m-0 whitespace-pre-wrap break-words text-[10.5px] leading-snug">{hover.content}</pre>
+        </div>
+      ) : null}
 
       <div className="mt-1 flex flex-wrap items-center gap-2">
         <SessionStateGlyph busy={!!session.busy} online={isActive} />

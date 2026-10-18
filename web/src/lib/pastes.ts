@@ -62,6 +62,15 @@ export function wholeTokenDeletion(
   return null;
 }
 
+/** every intact token in the text with its span, for hit-testing */
+export function tokenRanges(text: string): Array<{ token: string; from: number; to: number }> {
+  const out: Array<{ token: string; from: number; to: number }> = [];
+  TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TOKEN_RE.exec(text))) out.push({ token: m[0], from: m.index, to: m.index + m[0].length });
+  return out;
+}
+
 export function hasPasteTokens(text: string): boolean {
   TOKEN_RE.lastIndex = 0;
   return TOKEN_RE.test(text);
