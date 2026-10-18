@@ -422,6 +422,8 @@ export function SessionStateGlyph({ busy, online }: { busy: boolean; online: boo
   ) : online ? (
     <Icon kind="idle" title={label} className="size-3.5 text-sky-400" />
   ) : (
-    <Icon kind="offline" title={label} className="size-3.5 text-zinc-400 dark:text-zinc-600" />
+    /* offline is a failure state, not a neutral one: it must read at a glance
+       (zinc-on-dark was invisible, which is why drops looked like nothing) */
+    <Icon kind="offline" title={label} className="size-3.5 text-red-500" />
   );
 }

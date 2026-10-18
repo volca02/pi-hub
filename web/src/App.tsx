@@ -146,7 +146,8 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
         <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
           <Badge tone={wsConnected ? "green" : "amber"}>
             <Dot live={wsConnected} />
-            <span className="hidden sm:inline">{wsConnected ? "live" : "reconnecting"}</span>
+            {/* words always visible: a phone must show *why* the dot changed */}
+            <span>{wsConnected ? "live" : "reconnecting"}</span>
           </Badge>
           <span className="meta hidden md:inline">{hub?.user.username}</span>
           <Button

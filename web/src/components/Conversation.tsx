@@ -20,6 +20,7 @@ interface Loaded {
 export default function Conversation({
   session,
   refreshKey,
+  wsConnected,
   registerTail,
   commands,
   capabilities,
@@ -31,6 +32,8 @@ export default function Conversation({
 }: {
   session: SessionSummary;
   refreshKey: number;
+  /** browser socket health: the header says "reconnecting" when it is down */
+  wsConnected: boolean;
   registerTail: (fn: (ev: EventRow) => void) => void;
   commands: Command[];
   capabilities: string[];
@@ -210,6 +213,29 @@ export default function Conversation({
           {sessionLabel(session)}
         </h1>
         <SessionStateGlyph busy={session.busy === true} online={session.state === "active"} />
+        {session.state === "active" ? null : (
+          <span
+            className={cx(
+              "mono shrink-0 rounded px-1 py-0.5 text-[9px]",
+              session.state === "offline" ? "bg-red-500/10 text-red-500" : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+            )}
+            title={
+              session.state === "offline"
+                ? `Pi is not connected to this session (last event ${relTime(session.last_event_at)}); prompts wait on the hub until it returns`
+                : `Pi is connected but viewing another session (last event ${relTime(session.last_event_at)})`
+            }
+          >
+            {session.state}
+          </span>
+        )}
+        {wsConnected ? null : (
+          <span
+            className="mono shrink-0 rounded bg-amber-500/10 px-1 py-0.5 text-[9px] text-amber-500"
+            title="This browser lost the hub socket; it reconnects and refetches automatically"
+          >
+            reconnecting
+          </span>
+        )}
         <div
           className="mono min-w-0 flex-1 truncate text-[10px] leading-none text-zinc-500 dark:text-zinc-400"
           title={`${session.machine_name || "—"} · ${session.cwd || "—"} · model ${session.model || "—"}${session.thinking_level ? ` · think ${session.thinking_level}` : ""} · last event ${relTime(session.last_event_at)}`}

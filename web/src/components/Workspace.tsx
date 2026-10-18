@@ -205,6 +205,7 @@ export default function Workspace({ route }: { route: string[] }) {
               key={session.id}
               session={session}
               refreshKey={refreshKey}
+              wsConnected={hub.wsConnected}
               registerTail={registerTail}
               commands={commands}
               capabilities={capabilities}
@@ -232,11 +233,24 @@ export default function Workspace({ route }: { route: string[] }) {
         ) : (
           <div className="flex flex-1 items-center justify-center p-6">
             <div className="max-w-sm text-center">
-              <p className="text-sm font-medium">No session selected</p>
-              <p className="meta mt-1">
-                Sessions appear here as soon as a Pi process with the Hub extension connects. Create
-                an installation token from the Tokens page to get started.
-              </p>
+              {selectedId ? (
+                /* a dead link is an error, not the empty-state pitch */
+                <>
+                  <p className="mono text-sm font-medium text-red-600 dark:text-red-400">session not found</p>
+                  <p className="meta mt-1">
+                    <span className="mono">{selectedId}</span> is not in your session list - it was deleted, archived away, or the link is from
+                    another hub.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm font-medium">No session selected</p>
+                  <p className="meta mt-1">
+                    Sessions appear here as soon as a Pi process with the Hub extension connects. Create an installation token from the Tokens page
+                    to get started.
+                  </p>
+                </>
+              )}
             </div>
           </div>
         )}
