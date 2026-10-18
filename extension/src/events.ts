@@ -223,15 +223,18 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
   };
   lc.syncCommands = syncCommands;
 
-  // pi's queue is the authority on what is queued: it emits queue_update on
-  // every add, consume, edit and clear (console-typed, hub-delivered, or
-  // re-injected after compaction alike). The hub applies these snapshots
-  // wholesale - no inferred queues, no echo bookkeeping.
+  // What is queued in pi, mirrored: pi.on("input") sees every prompt
+  // (console, hub, template) BEFORE delivery and carries pi's queue mode;
+  // pi's queue_update event is TUI/JSON-only and never reaches extensions.
+  // The mirror publishes digest snapshots (agent.queue); see lifecycle.
   pi.on(
-    "queue_update",
-    safe("queue_update", (event) => {
-      const e = event as { steering?: readonly string[]; followUp?: readonly string[] };
-      lc.publishQueue(e.steering ?? [], e.followUp ?? []);
+    "input",
+    safe("input", (event, ctx) => {
+      lc.captureContext(ctx);
+      const e = event as { text?: unknown; streamingBehavior?: unknown };
+      const mode = e.streamingBehavior;
+      if (mode === "steer" || mode === "followUp") lc.noteQueued(String(e.text ?? ""), mode);
+      // observation only: return nothing so pi continues normal delivery
     }),
   );
 
@@ -341,6 +344,10 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
           payload.source = "remote";
           payload.command_id = cmdId;
         }
+        // the queued message is now in flight: retire its mirror entry
+        const parts = (msg.content ?? []) as Array<{ type?: string; text?: unknown }>;
+        const txt = parts.filter((c) => c.type === "text").map((c) => String(c.text ?? "")).join("\n");
+        lc.consumeQueuedByEcho(txt);
       }
       lc.enqueue("message.end", payload);
     }),

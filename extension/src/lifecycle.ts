@@ -87,10 +87,16 @@ export class Lifecycle {
   private session: PlainSession | null = null;
   private sessionManagerRef: { getBranch: (fromId?: string) => SessionEntryT[] } | null = null;
   private busy = false;
-  /* pi's queue is the authority: publishQueue() stamps full snapshots keyed by
-   * a digest of the items ("no follow-up" is digest null). pi emits
-   * queue_update on every change - add, consume, edit, clear - so any edit
-   * anywhere changes the digest and the hub just applies the new snapshot. */
+  /* The queue mirror: pi's input-event hook sees EVERY prompt (console, hub,
+   * template) before delivery, and pi's queue_update event never reaches
+   * extension runners (agent-session only _emits it to TUI/JSON listeners).
+   * So we mirror adds here, remove entries when their user-message echo
+   * arrives, and reconcile against ctx.hasPendingMessages() while busy.
+   * publishQueue() stamps the whole mirror as a digest-keyed snapshot; the
+   * hub applies snapshots wholesale - no inferred queues on the server. */
+  private queueMirror: { steering: string[]; followUp: string[] } = { steering: [], followUp: [] };
+  private queueWatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private queuePlaceholder = false;
   private lastWorkerState = "";
   private commandsDigest: string | null = null;
   private queueDigest: string | null = null;
@@ -662,6 +668,88 @@ export class Lifecycle {
     if (this.busy === busy) return;
     this.busy = busy;
     this.publishPresence();
+    if (busy) {
+      this.startQueueWatch();
+    } else {
+      // Idle means pi's queue is drained (pi loops follow-ups before it
+      // settles), so the mirror is empty by definition.
+      this.stopQueueWatch();
+      if (this.queueMirror.steering.length || this.queueMirror.followUp.length || this.queuePlaceholder) {
+        this.queueMirror = { steering: [], followUp: [] };
+        this.queuePlaceholder = false;
+        this.publishQueue([], []);
+      }
+    }
+  }
+
+  /**
+   * A prompt arrived while the agent was mid-turn: pi queued it (steer =
+   * injected at the next tool boundary, followUp = after the turn). Seen via
+   * pi.on("input"), so this covers console-typed and hub-delivered prompts.
+   */
+  noteQueued(text: string, behavior: "steer" | "followUp"): void {
+    const t = String(text ?? "").trim();
+    if (!t) return;
+    this.queueMirror[behavior === "steer" ? "steering" : "followUp"].push(t);
+    this.queuePlaceholder = false;
+    this.publishQueue(this.queueMirror.steering, this.queueMirror.followUp);
+    this.startQueueWatch();
+  }
+
+  /** A user message is being delivered: it consumed its mirror entry. */
+  consumeQueuedByEcho(text: string): void {
+    const t = String(text ?? "").trim();
+    if (!t) return;
+    const key = (x: string) => x.slice(0, 120).replace(/\s+/g, " ");
+    const want = key(t);
+    for (const bucket of ["steering", "followUp"] as const) {
+      const at = this.queueMirror[bucket].findIndex((x) => key(x) === want);
+      if (at >= 0) {
+        this.queueMirror[bucket].splice(at, 1);
+        this.publishQueue(this.queueMirror.steering, this.queueMirror.followUp);
+        return;
+      }
+    }
+  }
+
+  /**
+   * Re-align the mirror with pi. pi queues TUI input typed during compaction
+   * without the input event, so a pending queue with an empty mirror still
+   * gets a placeholder rather than silence.
+   */
+  private reconcilePending(): void {
+    const pending = this.currentCtx?.hasPendingMessages?.() ?? false;
+    const empty = !this.queueMirror.steering.length && !this.queueMirror.followUp.length;
+    if (!pending) {
+      if (!empty || this.queuePlaceholder) {
+        this.queueMirror = { steering: [], followUp: [] };
+        this.queuePlaceholder = false;
+        this.publishQueue([], []);
+      }
+      return;
+    }
+    if (empty && !this.queuePlaceholder) {
+      this.queuePlaceholder = true;
+      this.publishQueue(["queued in pi"], []); // placeholder, not a mirror entry
+    }
+  }
+
+  private startQueueWatch(): void {
+    if (this.queueWatchTimer) return;
+    const tick = () => {
+      this.queueWatchTimer = null;
+      if (!this.busy) return;
+      this.reconcilePending();
+      this.queueWatchTimer = setTimeout(tick, 900);
+    };
+    this.queueWatchTimer = setTimeout(tick, 900);
+  }
+
+  private stopQueueWatch(): void {
+    if (this.queueWatchTimer) {
+      clearTimeout(this.queueWatchTimer);
+      this.queueWatchTimer = null;
+    }
   }
 
   /**

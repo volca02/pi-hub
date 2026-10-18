@@ -126,7 +126,7 @@ test("disabled lifecycle refuses to restart", () => {
   expect(status.resolve()).toBe("disabled");
 });
 
-test("pi's queue_update is the queue authority: digest stamps, null=empty, dedupe", () => {
+test("queue mirror: input-event adds, echo consumes, reconcile placeholders, null=empty", () => {
   const status = new StatusStore(0);
   const lc = new Lifecycle({ status, piVersion: "1.0.3", now: () => 0 });
   const handlers = new Map<string, (e: any, c: any) => unknown>();
@@ -146,26 +146,51 @@ test("pi's queue_update is the queue authority: digest stamps, null=empty, dedup
   registerEventHandlers(pi, lc);
   const queues = () => lc.outbox.snapshot().events.filter((e) => e.kind === "agent.queue");
 
-  const fire = (e: any) => (handlers.get("queue_update") as any)(e, fakeCtx("sess_q"));
-  fire({ steering: [], followUp: [] }); // nothing queued at boot: silence
+  // pi's queue_update never reaches extension runners; the mirror rides the
+  // input event (fires for console AND hub prompts, before delivery).
+  const qctx = fakeCtx("sess_q") as any;
+  qctx.hasPendingMessages = () => true;
+  const fire = (e: any) => (handlers.get("input") as any)(e, qctx);
+  fire({ text: "idle prompt", source: "interactive" }); // idle: not a queue add
   expect(queues().length).toBe(0);
 
-  fire({ steering: [], followUp: ["and then refactor"] });
+  lc.setBusy(true);
+  fire({ text: "and then refactor", source: "interactive", streamingBehavior: "followUp" });
   expect(queues().length).toBe(1);
   expect(queues()[0].payload?.follow_up).toEqual(["and then refactor"]);
   expect(typeof queues()[0].payload?.digest).toBe("string");
 
-  fire({ steering: [], followUp: ["and then refactor"] }); // unchanged: deduped
-  expect(queues().length).toBe(1);
+  fire({ text: "and then refactor", source: "remote", streamingBehavior: "followUp" }); // queued twice = two entries
+  expect(queues()[queues().length - 1].payload?.follow_up).toEqual(["and then refactor", "and then refactor"]);
 
-  fire({ steering: ["steer left"], followUp: ["and then refactor"] }); // someone edited
-  expect(queues().length).toBe(2);
+  fire({ text: "steer left", source: "interactive", streamingBehavior: "steer" });
+  expect(queues()[queues().length - 1].payload?.steering).toEqual(["steer left"]);
 
-  fire({ steering: [], followUp: [] }); // consumed: the hash of nothing is null
-  expect(queues()[queues().length - 1].payload?.digest).toBeNull();
+  lc.consumeQueuedByEcho("and then refactor"); // one follow-up is in flight
+  expect(queues()[queues().length - 1].payload?.follow_up).toEqual(["and then refactor"]);
+  lc.consumeQueuedByEcho("and then refactor");
+  expect(queues()[queues().length - 1].payload?.follow_up).toEqual([]);
+  expect(queues()[queues().length - 1].payload?.steering).toEqual(["steer left"]);
 
   lc.repostQueue(); // reconnect: forced re-stamp heals hub restarts
-  expect(queues().length).toBe(3);
+  const reposted = queues()[queues().length - 1];
+  expect(reposted.payload?.digest).not.toBeNull();
+
+  lc.setBusy(false); // settle drains pi's queue: mirror clears, digest null
+  expect(queues()[queues().length - 1].payload?.digest).toBeNull();
+
+  // queued during compaction is invisible to input events: reconciliation
+  // against ctx.hasPendingMessages() at least shows SOMETHING is queued
+  fire({ text: "x", source: "interactive", streamingBehavior: "steer" }); // busy() is false: no watch
+  lc.setBusy(true);
+  lc.consumeQueuedByEcho("x"); // echo retires it
+  (lc as any).queueMirror = { steering: [], followUp: [] };
+  (lc as any).reconcilePending(); // pending=true, mirror empty -> placeholder
+  expect(queues()[queues().length - 1].payload?.steering).toEqual(["queued in pi"]);
+  qctx.hasPendingMessages = () => false;
+  (lc as any).reconcilePending(); // drained: silence restored
+  expect(queues()[queues().length - 1].payload?.digest).toBeNull();
+  lc.setBusy(false);
 
   (handlers.get("compaction_start") as any)({ reason: "threshold" }, fakeCtx("sess_q"));
   const compacting = lc.outbox.snapshot().events.filter((e) => e.kind === "session.compacting");

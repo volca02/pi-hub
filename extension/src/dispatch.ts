@@ -155,13 +155,8 @@ export class CommandExecutor {
     const deliverAs = this.deps.lifecycle.isBusy() ? "followUp" : undefined;
     this.deps.lifecycle.markRemotePrompt(frame.command_id);
     pi.sendUserMessage(text, deliverAs ? { deliverAs } : undefined);
-    if (deliverAs) {
-      // pi knows about it now: tell the UI it is a queued follow-up, tied to
-      // this command so the echo says exactly that.
-      try {      } catch {
-        /* echo only */
-      }
-    }
+    // (busy prompts need no queue notice here: pi's input event fires for
+    // hub-delivered text too, and the queue mirror stamps it.)
     // Accepted and queued/steered. The message.end echo tagged with this
     // command_id is the durable completion proof for the server.
     this.noteEcho(frame.command_id);
