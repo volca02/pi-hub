@@ -1406,6 +1406,15 @@ async fn h_command_create(
     // both 400, but a known kind with invalid payload fields reports `bad_payload`.
     let JsonLimited(body) = body?;
     let row = session_authorized(&st, &user, &id).await?;
+    // A subagent session is driven by its parent agent, not by browsers:
+    // prompting or re-shaping it mid-run corrupts the parent's bookkeeping
+    // (and users hit it by accident). Interrupt stays allowed - stopping a
+    // runaway child is legitimate.
+    if row.parent_session_id.is_some()
+        && matches!(body.kind.as_str(), "prompt" | "compact" | "set_thinking")
+    {
+        return Err(ApiError::conflict("subagent_is_parent_driven"));
+    }
     if !COMMAND_KINDS.contains(&body.kind.as_str()) {
         return Err(ApiError::bad_request("unknown_kind"));
     }

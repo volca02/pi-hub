@@ -350,3 +350,55 @@ async fn foreign_agent_cannot_report_command_status() {
     }
     panic!("owner's own status report never landed");
 }
+
+#[tokio::test]
+async fn subagent_sessions_refuse_prompts_but_allow_interrupt() {
+    let base = spawn().await;
+    let (s, _, _c) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    let (s, _) = req(&base, "POST", "/api/v1/users", Some(json!({"username":"alice","email":"a@t.l","password":"Us3r-Pass!","role":"user"})), Some(&root), None).await;
+    assert_eq!(s, 201);
+    let alice = login(&base, "alice", "Us3r-Pass!").await;
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"a"})), &alice).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+
+    // parent runtime links a child by name before the child even exists
+    let mut pws = agent_ws(&base, &token).await;
+    hello_ok(&mut pws, "rt_parent_1", "par-native").await;
+    pws.send(Message::Text(json!({"v":1,"type":"event","runtime_id":"rt_parent_1","seq":1,
+        "event":{"kind":"session.link","class":"intermediate","payload":{"agent":{"name":"scout#a1b2","id":"a1b2","type":"scout"}}}}).to_string().into())).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // child connects under the linked name (custom hello: hello_ok fixes name)
+    let mut cws = agent_ws(&base, &token).await;
+    cws.send(Message::Text(json!({"v":1,"type":"hello","runtime_id":"rt_child_1","machine_name":"box","pi_version":"t",
+        "capabilities":["prompt","interrupt"],"last_seq":0,
+        "active_session":{"native_id":"chi-native","name":"scout#a1b2","cwd":"/c"}}).to_string().into())).await.unwrap();
+    for _ in 0..15 {
+        match tokio::time::timeout(Duration::from_secs(5), futures_util::StreamExt::next(&mut cws)).await {
+            Ok(Some(Ok(Message::Text(t)))) => {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if v["type"] == "hello.ok" { break; }
+            }
+            _ => panic!("no hello.ok for child"),
+        }
+    }
+
+    // wait for the parked link to resolve onto the child session
+    let mut cid = String::new();
+    for _ in 0..20 {
+        let (_, sess) = req(&base, "GET", "/api/v1/sessions", None, Some(&alice), None).await;
+        if let Some(c) = sess["sessions"].as_array().unwrap().iter().find(|s| s["parent_session_id"] != json!(null)) {
+            cid = c["id"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert!(!cid.is_empty(), "link never resolved");
+
+    let (st, body, _) = req_c0(&base, "POST", &format!("/api/v1/sessions/{cid}/commands"), Some(json!({"kind":"prompt","payload":{"text":"oops"}})), &alice).await;
+    assert_eq!(st, 409, "prompt on subagent session must be refused: {body:?}");
+    let (st2, b2, _) = req_c0(&base, "POST", &format!("/api/v1/sessions/{cid}/commands"), Some(json!({"kind":"interrupt","payload":{}})), &alice).await;
+    assert!(st2 == 201 || st2 == 200, "interrupt on a runaway child must stay usable: {st2} {b2:?}");
+}

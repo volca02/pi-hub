@@ -58,7 +58,8 @@ export default function Composer({
     return () => window.clearTimeout(t);
   }, [text, session.id]);
 
-  const canPrompt = capabilities.includes("prompt");
+  const isSubagent = !!session.parent_session_id;
+  const canPrompt = capabilities.includes("prompt") && !isSubagent;
   const isActive = session.state === "active";
 
   const post = useCallback(
@@ -203,7 +204,9 @@ export default function Composer({
           placeholder={
             canPrompt
               ? "Message Pi…  / for commands · Enter to send"
-              : "This runtime does not accept remote prompts"
+              : isSubagent
+                ? "Subagents are driven by their parent - prompt the parent session"
+                : "This runtime does not accept remote prompts"
           }
           disabled={!canPrompt}
           onChange={(e) => setText(e.target.value)}
