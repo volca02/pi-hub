@@ -1,8 +1,43 @@
-import hljs from "highlight.js/lib/common";
+import hljs from "highlight.js/lib/core";
+/* Hand-curated set: what agent transcripts actually contain. The "common"
+   bundle (~40 languages) was ~55% of the syntax payload for languages no
+   pi session ever pastes; auto-detect now scores only these. */
+import bash from "highlight.js/lib/languages/bash";
+import c from "highlight.js/lib/languages/c";
+import cpp from "highlight.js/lib/languages/cpp";
+import dockerfile from "highlight.js/lib/languages/dockerfile";
+import go from "highlight.js/lib/languages/go";
+import ini from "highlight.js/lib/languages/ini";
+import javascript from "highlight.js/lib/languages/javascript";
+import json from "highlight.js/lib/languages/json";
+import makefile from "highlight.js/lib/languages/makefile";
+import plaintext from "highlight.js/lib/languages/plaintext";
+import python from "highlight.js/lib/languages/python";
+import rust from "highlight.js/lib/languages/rust";
+import typescript from "highlight.js/lib/languages/typescript";
+import xml from "highlight.js/lib/languages/xml";
+import yaml from "highlight.js/lib/languages/yaml";
 
-/* highlight.js "common" subset: ~40 frequent languages, no per-language
-   loading machinery. Returns HTML with hljs-* token classes, or null when
-   highlighting should not be attempted. */
+hljs.registerLanguage("bash", bash);
+hljs.registerLanguage("c", c);
+hljs.registerLanguage("cpp", cpp);
+hljs.registerLanguage("dockerfile", dockerfile);
+hljs.registerLanguage("go", go);
+hljs.registerLanguage("ini", ini);
+hljs.registerLanguage("javascript", javascript);
+hljs.registerLanguage("json", json);
+hljs.registerLanguage("makefile", makefile);
+hljs.registerLanguage("plaintext", plaintext);
+hljs.registerLanguage("python", python);
+hljs.registerLanguage("rust", rust);
+// toml is an alias inside the ini grammar; register both keys
+hljs.registerLanguage("toml", ini);
+hljs.registerLanguage("typescript", typescript);
+hljs.registerLanguage("xml", xml);
+hljs.registerLanguage("yaml", yaml);
+
+/* Returns HTML with hljs-* token classes, or null when highlighting should
+   not be attempted. Unknown fences fall through to plain text. */
 export function highlight(code: string, lang?: string): string | null {
   if (!code) return null;
   try {

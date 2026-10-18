@@ -305,6 +305,32 @@ export default function Composer({
      the document level (the key is pressed regardless of focus), and
      released on window blur so an alt-tab never strands the label */
   const [altDown, setAltDown] = useState(false);
+  /* touch long-press on Send = the thumb's Alt: hold past the timer and the
+     button relabels to Queue, releasing fires a follow-up. mouse pointers
+     never arm it - desktop already has a real modifier */
+  const holdTimer = useRef<number | null>(null);
+  const holdConsumed = useRef(false);
+  const [holdQueue, setHoldQueue] = useState(false);
+  const cancelHold = useCallback(() => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    holdTimer.current = null;
+    setHoldQueue(false);
+  }, []);
+  const startHold = (e: React.PointerEvent<HTMLButtonElement>) => {
+    cancelHold();
+    if (e.pointerType === "mouse" || !session.busy) return;
+    holdConsumed.current = false;
+    holdTimer.current = window.setTimeout(() => setHoldQueue(true), 400);
+  };
+  const releaseHold = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    holdTimer.current = null;
+    if (holdQueue && e.pointerType !== "mouse") {
+      holdConsumed.current = true;
+      setHoldQueue(false);
+      if (text.trim() && canPrompt && !sending) submit(text, "follow_up");
+    }
+  };
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       if (e.key === "Alt") setAltDown(true);
@@ -491,6 +517,10 @@ export default function Composer({
                 return;
               }
             }
+            if (e.key === "Escape" && !menuOpen) {
+              e.currentTarget.blur();
+              return;
+            }
             if (menuOpen) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
@@ -528,9 +558,21 @@ export default function Composer({
                 : "Send to Pi"
               : "Runtime does not advertise the prompt capability"
           }
-          onClick={(e) => submit(text, e.altKey ? "follow_up" : "steer")}
+          onPointerDown={startHold}
+          onPointerUp={releaseHold}
+          onPointerLeave={cancelHold}
+          onPointerCancel={cancelHold}
+          onContextMenu={(e) => e.preventDefault()}
+          onClick={(e) => {
+            if (holdConsumed.current) {
+              holdConsumed.current = false;
+              return;
+            }
+            submit(text, e.altKey ? "follow_up" : "steer");
+          }}
         >
-          {sending ? <Spinner /> : null} {session.busy ? (altDown ? "Queue" : "Steer") : "Send"}
+          {sending ? <Spinner /> : null}{" "}
+          {session.busy ? (altDown || holdQueue ? "Queue" : "Steer") : "Send"}
         </Button>
       </div>
 

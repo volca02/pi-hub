@@ -5,11 +5,28 @@ import { navigate } from "../lib/router";
 import { useHub } from "../lib/hub";
 import { api, errMsg } from "../lib/api";
 import Sidebar from "./Sidebar";
+import SessionJump from "./SessionJump";
 import Conversation from "./Conversation";
 import Composer from "./Composer";
 import { cx } from "./ui";
 
 export default function Workspace({ route }: { route: string[] }) {
+  /* `s` anywhere off-text opens the session jump - keyboard-first like the
+     terminal everyone is already living in */
+  const [jumpOpen, setJumpOpen] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "s") {
+        e.preventDefault();
+        setJumpOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const hub = useHub();
   const [drawer, setDrawer] = useState<"none" | "sidebar">("none");
   const [refreshKey, setRefreshKey] = useState(0);
@@ -162,6 +179,17 @@ export default function Workspace({ route }: { route: string[] }) {
           className="fixed inset-0 z-30 bg-black/50 lg:hidden"
           onClick={() => setDrawer("none")}
           aria-hidden
+        />
+      ) : null}
+
+      {jumpOpen ? (
+        <SessionJump
+          sessions={hub.sessions}
+          onClose={() => setJumpOpen(false)}
+          onPick={(id) => {
+            setJumpOpen(false);
+            navigate(`/sessions/${id}`);
+          }}
         />
       ) : null}
 

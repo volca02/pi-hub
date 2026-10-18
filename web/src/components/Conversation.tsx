@@ -318,6 +318,7 @@ export default function Conversation({
           {session.machine_name || "—"} · {session.cwd || "—"}
           {session.model ? ` · ${session.model}` : ""} · {relTime(session.last_event_at)}
         </div>
+        <CopyLinkButton />
         <button
           type="button"
           onClick={() => setShowSearch((v) => !v)}
@@ -839,5 +840,30 @@ function SearchBox({ sid, onJump, onClose }: { sid: string; onJump: (id: number)
         </ul>
       ) : null}
     </div>
+  );
+}
+
+/* -------------------------------- copy link ---- */
+
+/** Copies a direct link to this session; works for anyone who can log in. */
+function CopyLinkButton() {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      title="Copy link to this session"
+      className="shrink-0 rounded px-1.5 py-1 text-[10px] text-zinc-400 hover:bg-zinc-200/60 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-300"
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(window.location.href);
+          setCopied(true);
+          window.setTimeout(() => setCopied(false), 1200);
+        } catch {
+          /* clipboard blocked (http + no permission): nothing sane to do */
+        }
+      }}
+    >
+      {copied ? "copied" : "link"}
+    </button>
   );
 }

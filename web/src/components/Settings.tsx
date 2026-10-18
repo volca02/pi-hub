@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { setSettings, useSettings, PALETTES, type Mode, type ToolExpand } from "../lib/settings";
 import { Badge, cx } from "./ui";
 
@@ -11,7 +12,7 @@ function Row({
 }: {
   label: string;
   hint?: string;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-zinc-100 py-3 last:border-0 dark:border-zinc-800/70">
@@ -53,6 +54,14 @@ export function Seg<T extends string>({
         </button>
       ))}
     </div>
+  );
+}
+
+function Kbd({ children }: { children: React.ReactNode }) {
+  return (
+    <kbd className="mono rounded border border-zinc-300 bg-zinc-100 px-1.5 py-0.5 text-[10px] text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
+      {children}
+    </kbd>
   );
 }
 
@@ -110,6 +119,14 @@ export default function SettingsView() {
               onChange={(v) => setSettings({ thinkingOpen: v === "open" })}
             />
           </Row>
+        </div>
+
+        <h2 className="mono mb-1 text-[11px] uppercase tracking-wide text-zinc-400 dark:text-zinc-500">Keyboard</h2>
+        <div className="mb-5 rounded-xl border border-zinc-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900">
+          <Row label="Jump to session" hint="Anywhere outside a text field"><Kbd>s</Kbd></Row>
+          <Row label="Leave the composer" hint="Esc blurs; menus consume Esc first when open"><Kbd>Esc</Kbd></Row>
+          <Row label="Steer while generating" hint="Plain Enter injects into the current generation"><Kbd>&#9166;</Kbd></Row>
+          <Row label="Queue while generating" hint="Or long-press Send on touch"><Kbd>Alt</Kbd>+<Kbd>&#9166;</Kbd></Row>
         </div>
 
         <h2 className="mono mb-1 text-[11px] uppercase tracking-wide text-zinc-400 dark:text-zinc-500">Clock</h2>
