@@ -113,6 +113,8 @@ async fn run_agent(st: AppState, socket: WebSocket, auth: BearerAuth) {
         &installation_id,
         epoch,
         &capabilities,
+        hello.extension_version.as_deref(),
+        hello.pi_version.as_deref(),
     )
     .await;
     sqlx::query("UPDATE agent_tokens SET last_seen_at = ?1 WHERE id = ?2")

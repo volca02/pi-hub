@@ -591,7 +591,7 @@ mod chain_tests {
             .execute(&st.pool)
             .await
             .unwrap();
-        ensure_runtime(&st.pool, &runtime, &install, 1, &[]).await.unwrap();
+        ensure_runtime(&st.pool, &runtime, &install, 1, &[], None, None).await.unwrap();
         let sid = crate::events::upsert_session(
             &st.pool,
             &install,

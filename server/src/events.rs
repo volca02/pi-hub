@@ -867,13 +867,17 @@ pub async fn retention_prune(st: &AppState) {
     }
 }
 
-/// Convenience wrapper used by tests: ingest with no prior runtime row.
+/// Create/refresh a runtime row on hello. The extension bundle digest and pi
+/// version ride hello (docs/internal-contract.md) - persisting them makes
+/// "which machine still runs a stale bundle" answerable with one SELECT.
 pub async fn ensure_runtime(
     pool: &SqlitePool,
     runtime_id: &str,
     installation_id: &str,
     epoch: i64,
     capabilities: &[String],
+    extension_version: Option<&str>,
+    pi_version: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO runtimes (runtime_id, installation_id, epoch, capabilities, connected_at, extension_version, pi_version)
@@ -891,8 +895,8 @@ pub async fn ensure_runtime(
     .bind(epoch)
     .bind(serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".into()))
     .bind(now_ts())
-    .bind::<Option<String>>(None)
-    .bind::<Option<String>>(None)
+    .bind(extension_version)
+    .bind(pi_version)
     .execute(pool)
     .await?;
     Ok(())
@@ -1100,7 +1104,7 @@ mod snapshot_tests {
             .execute(&st.pool)
             .await
             .unwrap();
-        ensure_runtime(&st.pool, "rt_a", "inst_a", 1, &[]).await.unwrap();
+        ensure_runtime(&st.pool, "rt_a", "inst_a", 1, &[], None, None).await.unwrap();
         st
     }
 
