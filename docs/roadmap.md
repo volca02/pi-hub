@@ -44,6 +44,11 @@ Replaces the three patchwork transports (render hints / chain / LWW gauges)
 that generated most boundary bugs this month. Doc now, implementation only
 after the doc is agreed.
 
+Drafted: `docs/sync-v3-design.md` - three signal kinds (history / gauge /
+hint) + commands, one clock and one degrade rule each, and the hint rule
+that makes the #42/#48/#50/#51 bug class structural. Awaiting agreement;
+implementation has not started.
+
 ## 6. Quality-of-life pack
 - Keyboard shortcuts (g/s session jump, Esc blur composer).
 - Long-press Send on touch = queue (Enter/Alt+Enter equivalent for thumbs).
