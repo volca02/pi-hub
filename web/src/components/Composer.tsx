@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, errMsg } from "../lib/api";
+import {
+  createPasteStore,
+  expandPastes,
+  hasPasteTokens,
+  pasteToken,
+  shouldBlockPaste,
+  wholeTokenDeletion,
+} from "../lib/pastes";
 import { readDraft, writeDraft } from "../lib/util";
 import type { Command, SessionSummary, SlashCommand } from "../types";
 import { Button, SessionStateGlyph, Spinner, Textarea, cx } from "./ui";
@@ -33,6 +41,7 @@ export default function Composer({
   onSubmitted: () => void;
 }) {
   const [text, setText] = useState(() => readDraft(session.id));
+  const pastes = useRef(createPasteStore());
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const areaRef = useRef<HTMLTextAreaElement>(null);
@@ -88,9 +97,36 @@ export default function Composer({
   );
 
   const submit = useCallback(
-    (body: string) => void post("prompt", { text: body }, true),
+    // paste-block tokens expand back to their stashed originals here and
+    // only here - everything above this line treats the token as the text
+    (body: string) => void post("prompt", { text: expandPastes(body, pastes.current) }, true),
     [post],
   );
+
+  /* big pastes collapse to a [paste#N ...] token (pi's trick): one
+   * backspace deletes the whole paste instead of scrolling through it */
+  const onPaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (e.currentTarget.disabled) return; // programmatic paste on a read-only composer: drop it
+    const incoming = e.clipboardData.getData("text");
+    if (!shouldBlockPaste(incoming)) return;
+    e.preventDefault();
+    const el = areaRef.current;
+    const token = pasteToken(pastes.current, incoming);
+    if (!el) {
+      setText((t) => t + token);
+      return;
+    }
+    const before = el.value;
+    // execCommand keeps the browser undo stack intact for token inserts;
+    // where it is gone, splice manually at the caret
+    el.focus();
+    document.execCommand("insertText", false, token);
+    if (el.value === before) {
+      const at = el.selectionStart ?? before.length;
+      setText(before.slice(0, at) + token + before.slice(el.selectionEnd ?? at));
+      requestAnimationFrame(() => el.setSelectionRange(at + token.length, at + token.length));
+    }
+  }, []);
 
   /* ---- "/" command menu ---- */
   const [menuSel, setMenuSel] = useState(0);
@@ -209,8 +245,21 @@ export default function Composer({
                 : "This runtime does not accept remote prompts"
           }
           disabled={!canPrompt}
+          onPaste={onPaste}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {
+            /* a paste token is one object: a single Backspace at its end or
+             * Delete at its start removes the whole thing, never a piece */
+            if (e.key === "Backspace" || e.key === "Delete") {
+              const el = e.currentTarget;
+              const cut = wholeTokenDeletion(el.value, el.selectionStart ?? 0, el.selectionEnd ?? 0, e.key);
+              if (cut) {
+                e.preventDefault();
+                setText(el.value.slice(0, cut.from) + el.value.slice(cut.to));
+                requestAnimationFrame(() => el.setSelectionRange(cut.from, cut.from));
+                return;
+              }
+            }
             if (menuOpen) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 e.preventDefault();
@@ -254,6 +303,11 @@ export default function Composer({
 
       <div className="mt-1 flex flex-wrap items-center gap-2">
         <SessionStateGlyph busy={!!session.busy} online={isActive} />
+        {hasPasteTokens(text) ? (
+          <span className="meta" title="Each [paste#N ...] token expands back to its full text when you send; backspace deletes one in a single keystroke">
+            {(text.match(/\[paste#\d+ \d+ lines? [\d.]+(?:B|KB)\]/g) ?? []).length} paste block(s) expand on send
+          </span>
+        ) : null}
         {capabilities.includes("set_thinking") ? (
           <label className="meta inline-flex items-center gap-1" title="Pi's thinking level (applies immediately)">
             thinking
