@@ -8,6 +8,7 @@ import type { Transcript, TranscriptItem } from "../lib/transcript";
 import type { Command, EventRow, SessionSummary, SlashCommand } from "../types";
 import { Badge, Button, Collapsible, CopyButton, Icon, SessionStateGlyph, Spinner, cx } from "./ui";
 import { fmtTime, relTime, sessionLabel } from "../lib/util";
+import { settings } from "../lib/settings";
 import { highlight, looksLikeDiff } from "../lib/hl";
 import { presentAgentProgress, presentTool, type ToolPresentation } from "../lib/toolformat";
 import { DiffView } from "./DiffView";
@@ -522,6 +523,7 @@ function MessageItem({ item }: { item: TranscriptItem }) {
       {thinking.length > 0 ? (
         <Collapsible
           className="mb-1.5"
+          defaultOpen={settings().thinkingOpen}
           summary={
             <span className="meta inline-flex items-center gap-1">
               <Icon kind="brain" className="size-3 opacity-70" />
@@ -555,10 +557,12 @@ function MessageItem({ item }: { item: TranscriptItem }) {
 }
 
 function ToolItem({ item, allSessions }: { item: TranscriptItem; allSessions: SessionSummary[] }) {
-  /* source code work belongs in plain sight: edit/write cards open by default
-     (same policy as the terminal's tool-expand extension); everything else
-     stays collapsed, and the Agent card opens itself via its peek panel */
-  const opensOpen = ["edit", "write"].includes((item.name ?? "").toLowerCase());
+  /* what starts expanded is a user setting: everything, code edits only
+     (source work belongs in plain sight), or nothing */
+  const expand = settings().toolExpand;
+  const opensOpen =
+    expand === "all" ||
+    (expand === "code" && ["edit", "write"].includes((item.name ?? "").toLowerCase()));
   const updates = item.updates ?? [];
   const output = [updates.join("\n"), item.output ?? ""].filter(Boolean).join("\n");
   const base = useMemo(

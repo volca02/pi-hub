@@ -3,12 +3,13 @@ import { ApiError } from "./lib/api";
 import { HubCtx, type Hub } from "./lib/hub";
 import { useHubStore } from "./lib/hubstore";
 import { navigate, useHashRoute } from "./lib/router";
-import { applyPalette, applyTheme, cyclePalette, currentPalette, currentTheme, toggleTheme, type Palette, type Theme } from "./lib/util";
 import Login from "./components/Login";
 import Workspace from "./components/Workspace";
 import Tokens from "./components/Tokens";
 import Admin from "./components/Admin";
 import { Badge, Button, Dot, Spinner, cx } from "./components/ui";
+import { useSettings } from "./lib/settings";
+import Settings from "./components/Settings";
 
 type Phase = "checking" | "anonymous" | "authed";
 
@@ -17,14 +18,6 @@ export default function App() {
   const [firstRun, setFirstRun] = useState(false);
   const [nonce, setNonce] = useState(0);
   const route = useHashRoute();
-
-  useEffect(() => {
-    applyTheme(currentTheme());
-    // ?palette=dracula pins a palette (screenshots, demos, links); it sticks
-    // in storage like the picker would - it is a preference, not a query arg
-    applyTheme(currentTheme());
-    applyPalette(currentPalette());
-  }, []);
 
   const onUnauthorized = useCallback(() => {
     setPhase((p) => (p === "anonymous" ? p : "anonymous"));
@@ -125,8 +118,8 @@ export default function App() {
 
 function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }) {
   const hub = useContext(HubCtx);
-  const [theme, setTheme] = useState<Theme>(currentTheme());
-  const [palette, setPaletteState] = useState<Palette>(currentPalette());
+  // subscribe: clock format and palettes repaint open views instantly
+  useSettings();
   const page = route[0] ?? "sessions";
 
   const nav = (
@@ -136,6 +129,7 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
       {hub?.user.role === "admin" ? (
         <NavItem to="/admin" active={page === "admin"} label="Admin" />
       ) : null}
+      <NavItem to="/settings" active={page === "settings"} label="Settings" />
     </>
   );
 
@@ -158,22 +152,6 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
             <span>{wsConnected ? "live" : "reconnecting"}</span>
           </Badge>
           <span className="meta hidden md:inline">{hub?.user.username}</span>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setPaletteState(cyclePalette())}
-            tooltip={`Palette: ${palette} (click to cycle)`}
-          >
-            ◑
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setTheme(toggleTheme())}
-            tooltip="Toggle dark / light"
-          >
-            {theme === "dark" ? "☀" : "☾"}
-          </Button>
           <Button size="sm" variant="ghost" onClick={() => hub?.logout()} tooltip="Sign out">
             <span className="hidden sm:inline">Sign out</span>
             <span aria-hidden className="sm:hidden">⏻</span>
@@ -183,7 +161,8 @@ function Shell({ route, wsConnected }: { route: string[]; wsConnected: boolean }
 
       {page === "tokens" ? <Tokens /> : null}
       {page === "admin" ? <Admin /> : null}
-      {page !== "tokens" && page !== "admin" ? <Workspace route={route} /> : null}
+      {page === "settings" ? <Settings /> : null}
+      {page !== "tokens" && page !== "admin" && page !== "settings" ? <Workspace route={route} /> : null}
     </div>
   );
 }
