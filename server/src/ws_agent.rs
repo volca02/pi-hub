@@ -17,12 +17,47 @@ pub const CLOSE_REVOKED: u16 = 4403;
 pub const CLOSE_REPLACED: u16 = 4409;
 pub const CLOSE_POLICY: u16 = 4008;
 
+/// The token can ride the `Authorization` header, but that path leans on a
+/// non-standard WebSocket option (the spec forbids custom headers on the
+/// handshake, and the runtime only honors it as an extension). The standards
+/// track is `Sec-WebSocket-Protocol`: the client offers `pi-hub-auth.<token>`
+/// and the server echoes exactly that - the same trick GitHub and AWS use.
+/// The header path stays accepted: old installs predate the protocol path,
+/// and hand-rolled clients (tests, curl, ops) speak headers.
+pub const AUTH_PROTOCOL_PREFIX: &str = "pi-hub-auth.";
+
 /// `GET /api/v1/agent/ws` — bearer token auth happens before the upgrade.
 pub async fn h_agent_ws(
     ws: WebSocketUpgrade,
     State(st): State<AppState>,
     mut parts: axum::http::request::Parts,
 ) -> Response {
+    // A subprotocol-carried token becomes an Authorization header, so both
+    // transports run through the identical auth path - no second code that
+    // could forget expiry or revocation. An Authorization header, if present,
+    // always wins: the header is what a careful client would mean.
+    let offered = parts
+        .headers
+        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.split(',')
+                .map(str::trim)
+                .find(|p| p.starts_with(AUTH_PROTOCOL_PREFIX))
+                .map(|p| p.to_string())
+        });
+    let via_protocol = offered
+        .as_deref()
+        .and_then(|p| p.strip_prefix(AUTH_PROTOCOL_PREFIX))
+        .filter(|t| !t.is_empty() && parts.headers.get(axum::http::header::AUTHORIZATION).is_none())
+        .is_some();
+    if via_protocol {
+        if let Some(tok) = offered.as_deref().and_then(|p| p.strip_prefix(AUTH_PROTOCOL_PREFIX)) {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {tok}")) {
+                parts.headers.insert(axum::http::header::AUTHORIZATION, v);
+            }
+        }
+    }
     let auth = match BearerAuth::from_request_parts(&mut parts, &st).await {
         Ok(a) => a,
         Err(e) => {
@@ -38,6 +73,14 @@ pub async fn h_agent_ws(
     // 4x headroom on purpose: at exactly max_event_bytes axum kills oversized
     // connections silently. Letting them through lets handle_text log a warn
     // and close with a policy code, so the failure is visible in server logs.
+    // Echo once auth succeeded, whether the token rode the protocol or the
+    // header: a client that offered protocols and gets no echo must (and
+    // does) fail the connection, and new clients offer while also sending
+    // the header for old servers.
+    let ws = match &offered {
+        Some(p) => ws.protocols([p.clone()]),
+        _ => ws,
+    };
     ws.max_message_size(st.cfg.max_event_bytes.saturating_mul(4))
         .on_upgrade(move |socket| run_agent(st, socket, auth))
 }

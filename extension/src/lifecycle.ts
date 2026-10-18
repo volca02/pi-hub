@@ -940,7 +940,9 @@ export function defaultWsFactory(): WebSocketFactory | undefined {
   const WS = (globalThis as { WebSocket?: any }).WebSocket;
   if (typeof WS === "function") {
     return (url, opts) =>
-      new WS(url, { headers: opts.headers } as any) as unknown as import("./connection.ts").WebSocketLike;
+      // spec form takes the protocols array directly; the headers object is
+      // the runtime's nonstandard extension for the legacy path
+      new WS(url, (opts.protocols ?? { headers: opts.headers ?? {} }) as any) as unknown as import("./connection.ts").WebSocketLike;
   }
   // No 'ws' runtime dependency is added; we only feature-detect.
   return undefined;

@@ -7,7 +7,7 @@ DB schema: `server/migrations/001_init.sql`. IDs: `inst_`/`ss_`/`cmd_` = prefix 
 ## Auth model
 
 - Browser: cookie `hub_session` (HttpOnly, SameSite=Lax, Secure behind proxy) = random 32B b64url; DB stores sha256. Cookie `hub_csrf` (readable) must be echoed in `X-CSRF-Token` header on all non-GET `/api/v1` requests (double-submit). Logout/user-disable deletes web_sessions rows.
-- Agent WS: `Authorization: Bearer <token>` header. Token = `phub_` + 48 random base64url chars (≥256 bits). DB stores sha256 hex only. Token maps to one installation + user. Revoked/expired token → WS close code 4401, HTTP 401.
+- Agent WS auth, two transports one path: the client offers `Sec-WebSocket-Protocol: pi-hub-auth.<token>` (spec-legal; handshake headers are forbidden by RFC 6455 and only work as a runtime extension) and/or sends `Authorization: Bearer <token>`. The server authenticates - header wins if both are present - and on success echoes the offered protocol; a client that offered protocols and receives no echo must fail the connection, which is how an extension detects a server too old to know the protocol path and falls back to header-only. Token = `phub_` + 48 random base64url chars (≥256 bits; alphabet is valid RFC 6455 tchars). DB stores sha256 hex only. Token maps to one installation + user. Revoked/expired token → WS close code 4401, HTTP 401.
 - Rate limit login: 10/min/IP in-memory.
 
 ## HTTP API `/api/v1` (JSON; errors `{"error":{"code":...,"message":...}}`)
@@ -238,7 +238,11 @@ checkouts are exempt) adopts the hub's bundle when the digests differ. The
 complete download must digest to the server version *before* any write; files
 land via per-file tmp+rename. Running code is never swapped mid-turn - updates
 apply on the next `/reload` or session start, and the user is notified.
-`/hub-update` runs the same flow manually and always reports. The runtime hello
+`/hub-update` runs the same flow manually and always reports. The fresh-install
+installer pins the same way: it captures `x-ext-version` from the manifest headers,
+recomputes the digest over the staged bytes (C-sorted `name\0content`, sha256,
+first 12 hex) and refuses to install on mismatch or on a hub that sends no digest.
+The runtime hello
 reports the installed bundle digest as `extension_version`.
 
 ## Server behavior summary

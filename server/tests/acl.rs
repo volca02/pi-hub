@@ -548,3 +548,35 @@ async fn fts_search_indexes_live_events_and_honors_tenants() {
     let (s, _) = req(&base, "GET", &format!("/api/v1/sessions/{ss}/search?q=mango"), None, Some(&bob), None).await;
     assert!(s >= 400);
 }
+
+#[tokio::test]
+async fn agent_accepts_subprotocol_token_and_echoes_it() {
+    let base = spawn().await;
+    let (s, _, _) = req_c(&base, "POST", "/api/v1/init", Some(json!({"username":"root","email":"root@t.l","password":"R00t-Pass!"}))).await;
+    assert!(s == 201 || s == 409);
+    let root = login(&base, "root", "R00t-Pass!").await;
+    let (_, tok, _) = req_c0(&base, "POST", "/api/v1/tokens", Some(json!({"label":"p"})), &root).await;
+    let token = tok["token"].as_str().unwrap().to_string();
+
+    // token via offered subprotocol: the response must echo it back
+    let url = format!("{base}/api/v1/agent/ws").replace("http://", "ws://");
+    let mut r = url.clone().into_client_request().unwrap();
+    r.headers_mut().insert("sec-websocket-protocol", format!("pi-hub-auth.{token}").parse().unwrap());
+    let (mut ws, resp) = connect_async(r).await.expect("subprotocol handshake");
+    assert_eq!(
+        resp.headers().get("sec-websocket-protocol").and_then(|v| v.to_str().ok()),
+        Some(format!("pi-hub-auth.{token}").as_str()),
+        "server must echo the authenticated protocol"
+    );
+    hello_ok(&mut ws, "rt_proto", "proto-native").await;
+
+    // a garbage protocol token is a plain auth failure, not an echo
+    let mut r2 = url.into_client_request().unwrap();
+    r2.headers_mut().insert("sec-websocket-protocol", "pi-hub-auth.phub_nope".parse().unwrap());
+    let err = connect_async(r2).await.expect_err("bogus token must not upgrade");
+    let rejected = match &err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => resp.status().as_u16(),
+        _ => 0,
+    };
+    assert!(rejected == 401 || rejected == 403, "unexpected: {err:?}");
+}

@@ -40,7 +40,10 @@ export interface WebSocketLike {
   readyState?: number;
 }
 
-export type WebSocketFactory = (url: string, opts: { headers: Record<string, string> }) => WebSocketLike;
+export type WebSocketFactory = (
+  url: string,
+  opts: { headers?: Record<string, string>; protocols?: string[] },
+) => WebSocketLike;
 
 export interface TickHandle {
   cancel(): void;
@@ -114,6 +117,9 @@ export class ConnectionWorker {
   private staleTimer: TickHandle | null = null;
   private reconnectTimer: TickHandle | null = null;
   private attempt = 0;
+  /** set once subprotocol offers proved useless (see authOptions) */
+  private legacyAuth = false;
+  private protoFails = 0;
   private heartbeatMs = DEFAULT_HEARTBEAT_MS;
   private maxFrameBytes = 262144;
   private lastSeq = 0; // highest seq we believe the server durably received (per hello.ok)
@@ -223,14 +229,28 @@ export class ConnectionWorker {
     return rnd() * cap;
   }
 
+  /**
+   * Token transport negotiation. New path: the token rides `Sec-WebSocket-
+   * Protocol` as an offered `pi-hub-auth.<token>` - the spec-legal channel
+   * (custom handshake headers are forbidden, the runtime supports them only
+   * as a nonstandard extension). The Authorization header rides along so a
+   * server older than the protocol path still authenticates us; such a
+   * server will not echo the protocol, the socket will fail to open, and
+   * after a few silent failures we stop offering it (legacyAuth) and speak
+   * headers only - the one channel every server version understands.
+   */
+  private authOptions(): { headers?: Record<string, string>; protocols?: string[] } {
+    const headers = { Authorization: `Bearer ${this.deps.token}` };
+    if (this.legacyAuth) return { headers };
+    return { protocols: [`pi-hub-auth.${this.deps.token}`], headers };
+  }
+
   private connect(): void {
     if (!this.alive()) return;
     this.deps.onState("connecting");
     let ws: WebSocketLike;
     try {
-      ws = this.deps.wsFactory(this.deps.wsUrl, {
-        headers: { Authorization: `Bearer ${this.deps.token}` },
-      });
+      ws = this.deps.wsFactory(this.deps.wsUrl, this.authOptions());
     } catch (e) {
       this.deps.setLastError(`websocket create failed: ${(e as Error).message}`);
       this.scheduleReconnect();
@@ -291,6 +311,16 @@ export class ConnectionWorker {
     this.deps.setConnectedSince(null);
     this.deps.onState("offline");
     this.attempt++;
+    // Repeated reconnects that never reached `open` while offering the auth
+    // subprotocol mean a server that cannot echo it: stop offering. The
+    // header path works on every server version, so this can only help.
+    if (!this.legacyAuth) {
+      this.protoFails++;
+      if (this.protoFails >= 3) {
+        this.legacyAuth = true;
+        this.deps.setLastError("subprotocol handshake never completed; using Authorization header auth");
+      }
+    }
     const wait = this.backoffMs();
     this.reconnectTimer = this.deps.setTimeout(() => {
       if (!this.alive()) return;
@@ -301,6 +331,7 @@ export class ConnectionWorker {
 
   private onOpen(): void {
     if (!this.alive()) return;
+    this.protoFails = 0;
     this.deps.onState("auth");
     const hello: HelloFrame & { active_session: ActiveSessionInfo | null } = {
       v: PROTOCOL_VERSION as 1,

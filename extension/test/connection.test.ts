@@ -70,6 +70,7 @@ class FakeSocket implements WebSocketLike {
 interface Harness {
   worker: ConnectionWorker;
   sockets: FakeSocket[];
+  optsSeen: Array<{ headers?: Record<string, string>; protocols?: string[] }>;
   clock: FakeClock;
   buffer: OutboxRecord[];
   states: string[];
@@ -91,7 +92,9 @@ interface HarnessOpts {
 function harness(opts: HarnessOpts = {}): Harness {
   const clock = new FakeClock();
   const sockets: FakeSocket[] = [];
-  const factory: WebSocketFactory = () => {
+  const optsSeen: Array<{ headers?: Record<string, string>; protocols?: string[] }> = [];
+  const factory: WebSocketFactory = (_url, o) => {
+    optsSeen.push(o);
     const s = new FakeSocket();
     sockets.push(s);
     return s;
@@ -134,6 +137,7 @@ function harness(opts: HarnessOpts = {}): Harness {
   return {
     worker,
     sockets,
+    optsSeen,
     clock,
     buffer,
     states,
@@ -498,4 +502,34 @@ test("scheduleReconnect is idempotent (one pending attempt max)", () => {
   s.fireClose(1006); // second close from the same socket while retry pending
   h.clock.advance(1000);
   expect(h.sockets.length).toBe(2);
+});
+
+test("auth transport: subprotocol offered first, header-only fallback after repeated silent failures", () => {
+  const h = harness();
+  h.worker.start();
+  expect(h.optsSeen[0]).toEqual({
+    protocols: ["pi-hub-auth.phub_test"],
+    headers: { Authorization: "Bearer phub_test" },
+  });
+  // three reconnects that never reach `open` (a server that cannot echo the
+  // protocol fails exactly like this): the worker must stop offering it.
+  // advance stays under the 10s hello timer so each round is exactly one close.
+  for (let i = 0; i < 3; i++) {
+    h.socket().fireClose(1006);
+    h.clock.advance(3_000);
+  }
+  // grow-past the exponential backoff so the next socket actually appears
+  h.clock.advance(120_000);
+  const last = h.optsSeen[h.optsSeen.length - 1]!;
+  expect(last.protocols).toBeUndefined();
+  expect(last.headers?.Authorization).toBe("Bearer phub_test");
+});
+
+test("auth transport: a successful open keeps the subprotocol offered", () => {
+  const h = harness();
+  handshake(h);
+  h.socket().fireClose(1006);
+  h.clock.advance(3_000);
+  const last = h.optsSeen[h.optsSeen.length - 1]!;
+  expect(last.protocols).toEqual(["pi-hub-auth.phub_test"]);
 });

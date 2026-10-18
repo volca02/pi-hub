@@ -131,8 +131,15 @@ FILES="index.ts config.ts protocol.ts outbox.ts chain.ts connection.ts lifecycle
 # files it actually embeds, so a module added after this script shipped is still
 # installed. The list above is only the fallback (and the source-dir path).
 if [ -z "${SRC_DIR:-}" ] && [ -n "${SRC_URL:-}" ]; then
-    MAN=$(curl -fsSL "${SRC_URL%/src}/manifest" 2>/dev/null || true)
-    LIST=$(printf '%s' "$MAN" | tr -d ' \n' | sed -n 's/.*"files":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' '\n' | grep -E '^[A-Za-z0-9._-]+\.ts$' | tr '\n' ' ')
+    EXT_HDR=$(mktemp) || die "mktemp failed"
+    EXT_MAN=$(mktemp) || die "mktemp failed"
+    curl -fsSL -D "$EXT_HDR" -o "$EXT_MAN" "${SRC_URL%/src}/manifest" 2>/dev/null || true
+    # the manifest's x-ext-version is the sha256 (first 12 hex) over the
+    # sorted name+0+content of every served file: the install is only
+    # accepted if the staged bytes recompute to it
+    EXT_EXPECT=$(grep -i '^x-ext-version:' "$EXT_HDR" | tail -1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r\n')
+    LIST=$(tr -d ' \n' < "$EXT_MAN" | sed -n 's/.*"files":\[\([^]]*\)\].*/\1/p' | tr -d '"' | tr ',' '\n' | grep -E '^[A-Za-z0-9._-]+\.ts$' | tr '\n' ' ')
+    rm -f "$EXT_HDR" "$EXT_MAN"
     [ -n "$LIST" ] && FILES=$LIST
 fi
 
@@ -168,6 +175,22 @@ for f in $FILES; do
         install_file_from_url "$f" "$STAGE/$f" 600
     fi
 done
+
+# --- pin the bytes we downloaded ---------------------------------------------
+# The manifest's x-ext-version is the bundle's content digest (same function
+# the extension uses to detect drift). Transport said it was the hub; this
+# says the hub's OWN bytes arrived intact - a tampered proxy or a truncated
+# download changes the digest and dies here, before anything is installed.
+if [ -z "${SRC_DIR:-}" ] && [ -n "${SRC_URL:-}" ]; then
+    command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify a downloaded bundle"
+    [ -n "${EXT_EXPECT:-}" ] || die "hub sent no x-ext-version; refusing an unverified download"
+    BUNDLE_SUM=$(for _f in $(printf '%s\n' $FILES | LC_ALL=C sort); do
+        printf '%s\0' "$_f"
+        cat "$STAGE/$_f"
+    done | sha256sum | cut -c1-12)
+    [ "$BUNDLE_SUM" = "$EXT_EXPECT" ] || die "bundle digest mismatch (got $BUNDLE_SUM, expected $EXT_EXPECT) - refusing to install"
+    echo "bundle digest verified: $BUNDLE_SUM"
+fi
 
 if [ -n "$SRC_DIR" ] && [ -f "$SRC_PKG" ]; then
     install_file_from_dir "../package.json" "$STAGE/package.json" 600 2>/dev/null || \
