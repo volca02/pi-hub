@@ -609,7 +609,7 @@ export default function Composer({
           </span>
         ) : null}
         {capabilities.includes("set_thinking") ? (
-          <label className="meta inline-flex items-center gap-1" title="Pi's thinking level (applies immediately)">
+          <label className="meta inline-flex items-center gap-1" title="Pi's requested thinking level (applies immediately). Some models reason on their own even at off - then the transcript shows thinking regardless.">
             thinking
             <select
               id="pihub-thinking"

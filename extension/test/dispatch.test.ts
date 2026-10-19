@@ -102,3 +102,25 @@ test("busy prompts honor deliver_as: steer injects, absent queues behind", async
   await executor(false).execute(frame({ payload: { text: "hi", deliver_as: "steer" } }));
   expect(sent[3].opts).toBeUndefined(); // idle: nothing to steer
 });
+
+// regression: bug82 - a web set_thinking executed, reported completed, and the
+// hub still showed the old level: pi's setter is silent, so the extension is
+// the only one who can announce the change. Execution must re-present meta.
+test("set_thinking re-announces the level through session meta", async () => {
+  const set: string[] = [];
+  const meta: Array<Record<string, unknown>> = [];
+  const ex = new CommandExecutor({
+    pi: { setThinkingLevel: (l: string) => set.push(l) } as never,
+    lifecycle: {
+      getCurrentCtx: () => null,
+      markRemotePrompt: () => {},
+      isBusy: () => false,
+      runtimeId: "rt_1",
+      setSessionMeta: (m: Record<string, unknown>) => meta.push(m),
+    } as never,
+    sendStatus: () => {},
+  });
+  await ex.execute(frame({ command: "set_thinking", payload: { level: "medium" } }));
+  expect(set).toEqual(["medium"]);
+  expect(meta).toEqual([{ thinking_level: "medium" }]);
+});

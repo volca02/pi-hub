@@ -263,3 +263,28 @@ test("resume/fork session_start records the predecessor file into the hello sess
     .activeSessionFrame();
   expect(again?.continued_from_path).toBeUndefined();
 });
+
+// regression: bug82 - thinking changed in the terminal never reached the hub:
+// pi emits no event for it and session_info_changed carries only the name.
+// captureContext sees pi's real level on every event it accompanies; a
+// difference from the last reported value must announce itself once.
+test("captureContext announces a thinking-level change exactly once", () => {
+  const status = new StatusStore(0);
+  const lc = new Lifecycle({ status, piVersion: "1.0.3" });
+  const { pi } = fakePi();
+  const cap: Array<Record<string, unknown>> = [];
+  const spy = (kind: string, payload: Record<string, unknown>) => {
+    cap.push({ kind, ...payload });
+  };
+  lc.enqueue = spy as never;
+  const ctx = fakeCtx("sess_t") as ReturnType<typeof fakeCtx> & { thinkingLevel?: string };
+  lc.onSessionStart(pi, ctx);
+  cap.length = 0;
+  ctx.thinkingLevel = "high"; // the TUI selector moved
+  lc.captureContext(ctx);
+  const metas = cap.filter((e) => e.kind === "session.meta");
+  expect(metas.length).toBe(1);
+  expect(metas[0].thinking_level).toBe("high");
+  lc.captureContext(ctx); // unchanged: silent
+  expect(cap.filter((e) => e.kind === "session.meta").length).toBe(1);
+});
