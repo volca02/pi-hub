@@ -96,6 +96,8 @@ export interface ExecutorDeps {
     markRemotePrompt: (commandId: string) => void;
     isBusy: () => boolean;
     runtimeId: string;
+    /** bug82: re-present applied meta pi will not announce (thinking level) */
+    setSessionMeta?: (m: { model?: string; thinking_level?: string }) => void;
     /** report a hub prompt pi has queued (follow-up/steer) to the UI */
   };
   sendStatus: (commandId: string, status: CommandStatusValue, error: string | null) => void;
@@ -207,6 +209,11 @@ export class CommandExecutor {
     }
     this.sendStatusSafe(frame.command_id, "executing", null);
     pi.setThinkingLevel(level as any);
+    // bug82: pi's setter is silent - session_info_changed covers the name
+    // only, and thinking changes emit nothing. The web switch reads
+    // session.meta, so unless WE announce the applied level, the UI keeps
+    // showing "off" while the model visibly thinks.
+    this.deps.lifecycle.setSessionMeta?.({ thinking_level: level });
     this.sendStatusSafe(frame.command_id, "completed", null);
   }
 }
@@ -219,6 +226,7 @@ export function makeCommandExecutor(deps: {
     markRemotePrompt: (commandId: string) => void;
     isBusy: () => boolean;
     runtimeId: string;
+    setSessionMeta?: (m: { model?: string; thinking_level?: string }) => void;
   };
   sendStatus: (commandId: string, status: CommandStatusValue, error: string | null) => void;
 }): CommandExecutor {

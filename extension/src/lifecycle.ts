@@ -262,6 +262,20 @@ export class Lifecycle {
         cwd: sm.getCwd() ?? ctx.cwd ?? "",
       };
       this.status.bindRenderContext({ setStatus: (k, t) => ctx.ui.setStatus(k, t) });
+      // bug82: pi emits no event when the thinking level (or model) moves -
+      // the TUI selector changes state the hub would never learn about.
+      // Every ctx we capture carries pi's real values, so a difference from
+      // the last reported one announces itself exactly once, here.
+      if (this.session.native_id) {
+        const lvl = (ctx as { thinkingLevel?: unknown }).thinkingLevel;
+        if (typeof lvl === "string" && lvl !== this.thinkingLevel) {
+          this.setSessionMeta({ thinking_level: lvl });
+        }
+        const mid = ctx.model?.id;
+        if (typeof mid === "string" && mid !== this.model) {
+          this.setSessionMeta({ model: mid });
+        }
+      }
     } catch (e) {
       this.setLastError(`captureContext failed: ${(e as Error).message}`);
     }
