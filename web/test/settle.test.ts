@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { applyEvent, buildTranscript, liveAfter } from "../src/lib/transcript";
+import { presentTool } from "../src/lib/toolformat";
 import type { EventRow } from "../src/types";
 
 const row = (id: number, kind: string, payload: unknown): EventRow =>
@@ -119,4 +120,60 @@ test("refetch dedups streamed copies by snapshot membership and floor, raced row
   // rule against every live row; membership + a real floor ignore the poison
   const poison = [...streamed, row(2, "message.end", { message_id: "m3", role: "user", text: "y" })];
   expect(liveAfter(poison, { ids: new Set([Number.MAX_SAFE_INTEGER, 1]), min: 1 }).map((e) => e.id)).toEqual([10, 12, 2]);
+});
+
+/* regression: bug83 - "$ ?" tool cards. pi fires tool_execution_update before
+ * tool_execution_start for most tools (517 of 755 hub tool calls), so the
+ * update built the item and the reducer threw the later start frame - the live
+ * path's only carrier of args - away as a "duplicate start". */
+test("bug83_update_before_start_keeps_args", () => {
+  const t = buildTranscript([
+    row(1, "tool.update", { tool_call_id: "tc1", name: "bash", text: "running" }),
+    row(2, "tool.start", { tool_call_id: "tc1", name: "bash", args: '{"command":"ls -l"}' }),
+    row(3, "tool.end", { tool_call_id: "tc1", name: "bash", output: "file1" }),
+  ]);
+  expect(t.items.length).toBe(1); // merged, not duplicated
+  const tool = t.items[0];
+  expect(tool.args).toBe('{"command":"ls -l"}');
+  expect(tool.updates).toEqual(["running"]); // streamed progress survives
+  expect(tool.toolDone).toBe(true);
+  expect(presentTool(tool.name ?? "", tool.args ?? "", tool.output ?? "").title).toBe("$ ls -l");
+});
+
+test("bug83_late_start_never_overwrites_and_placeholder_name_is_adopted", () => {
+  // args already held (chain row first): a late start must not clobber them
+  let t = buildTranscript([
+    row(1, "tool.end", { chain: true, tool_call_id: "tc1", name: "bash", args: '{"command":"real"}', output: "x" }),
+    row(2, "tool.start", { tool_call_id: "tc1", name: "bash", args: '{"command":"late"}' }),
+  ]);
+  expect(t.items[0].args).toBe('{"command":"real"}');
+  // an update row that never carried a name leaves the "tool" placeholder,
+  // which the start frame is allowed to replace
+  t = buildTranscript([
+    row(3, "tool.update", { tool_call_id: "tc2", text: "running" }),
+    row(4, "tool.start", { tool_call_id: "tc2", name: "read", args: '{"path":"a.ts"}' }),
+  ]);
+  expect(t.items[0].name).toBe("read");
+  expect(t.items[0].args).toBe('{"path":"a.ts"}');
+});
+
+test("bug83_cold_snapshot_tool_rows_keep_their_args", () => {
+  const t = buildTranscript([
+    row(1, "history.snapshot", {
+      messages: [
+        { role: "assistant", text: "checking" },
+        { role: "tool", tool_call_id: "t1", name: "bash", text: "out", args_summary: '{"command":"pwd"}' },
+      ],
+    }),
+  ]);
+  const tool = t.items.find((i) => i.kind === "tool")!;
+  expect(tool.args).toBe('{"command":"pwd"}');
+  expect(presentTool(tool.name ?? "", tool.args ?? "", tool.output ?? "").title).toBe("$ pwd");
+});
+
+test("bug83_no_args_degrades_to_a_named_card_not_a_bare_question_mark", () => {
+  const pres = presentTool("bash", "", "some output");
+  expect(pres.title).toContain("bash");
+  expect(pres.title).not.toContain("?");
+  expect(pres.cmd).toBeUndefined();
 });

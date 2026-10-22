@@ -41,6 +41,13 @@ const short = (v: unknown, n = 48): string => {
 
 const countLines = (s: string): number => s.split("\n").filter(Boolean).length;
 
+/* A card can reach the renderer with no arguments at all. Only the durable
+ * chain row carries them (pi stores args on the assistant entry); a live
+ * tool.end whose tool.start row was superseded before the browser refetched
+ * has nothing left to merge. Print the tool name and say what is missing -
+ * "$ ?" read as a broken tool call, not as missing data (regression: bug83). */
+const NOARGS = "(args not stored)";
+
 const lastLine = (s: string): string | undefined => {
   const lines = s.split("\n").map((l) => l.trim()).filter(Boolean);
   return lines.length ? lines[lines.length - 1] : undefined;
@@ -182,49 +189,49 @@ export function presentTool(name: string, args: string, outputRaw: string): Tool
 
   switch (name) {
     case "bash": {
-      const command = str(a?.command) ?? "?";
+      const command = str(a?.command);
       const timeout = typeof a?.timeout === "number" ? ` (timeout ${a.timeout}s)` : "";
       return {
-        title: `$ ${command}`,
-        cmd: `$ ${command}${timeout}`,
+        title: command ? `$ ${command}` : `bash ${NOARGS}`,
+        cmd: command ? `$ ${command}${timeout}` : undefined,
         bodyKind: "text",
         body: output,
         preview: lastLine(output),
       };
     }
     case "read": {
-      const path = str(a?.path) ?? str(a?.file_path) ?? "?";
+      const path = str(a?.path) ?? str(a?.file_path);
       const range =
         typeof a?.offset === "number"
           ? ` (from line ${a.offset}${typeof a.limit === "number" ? `, ${a.limit} lines` : ""})`
           : "";
       return {
-        title: `read ${path}${range}`,
+        title: path ? `read ${path}${range}` : `read ${NOARGS}`,
         bodyKind: "text",
         body: output,
         preview: output ? `${output.split("\n").length} lines` : undefined,
       };
     }
     case "edit": {
-      const path = str(a?.path) ?? str(a?.file_path) ?? "?";
+      const path = str(a?.path) ?? str(a?.file_path);
       const edits = Array.isArray(a?.edits) ? (a.edits as { oldText?: string; newText?: string }[]) : [];
       const removed = edits.reduce((n, e) => n + countLines(e.oldText ?? ""), 0);
       const added = edits.reduce((n, e) => n + countLines(e.newText ?? ""), 0);
       return {
-        title: `edit ${path}`,
+        title: path ? `edit ${path}` : `edit ${NOARGS}`,
         bodyKind: "diff",
-        body: synthesizeEditDiff(path, edits),
+        body: synthesizeEditDiff(path ?? "?", edits),
         preview: `${edits.length} edit${edits.length === 1 ? "" : "s"} · −${removed} +${added}`,
       };
     }
     case "write": {
-      const path = str(a?.path) ?? "?";
+      const path = str(a?.path);
       const content = str(a?.content) ?? "";
       return {
-        title: `write ${path}`,
+        title: path ? `write ${path}` : `write ${NOARGS}`,
         bodyKind: "code",
         body: content || output,
-        lang: langForPath(path),
+        lang: path ? langForPath(path) : undefined,
         preview: `${countLines(content)} lines`,
       };
     }
@@ -234,7 +241,7 @@ export function presentTool(name: string, args: string, outputRaw: string): Tool
       const globv = str(a?.glob);
       const glob = globv ? ` (${globv})` : "";
       return {
-        title: `grep ${str(a?.pattern) ?? "?"}${where}${glob}`,
+        title: str(a?.pattern) ? `grep ${str(a?.pattern)}${where}${glob}` : `grep ${NOARGS}`,
         bodyKind: "text",
         body: output,
         preview: output ? `${output.split("\n").filter(Boolean).length} matches` : "no matches",
@@ -244,7 +251,7 @@ export function presentTool(name: string, args: string, outputRaw: string): Tool
       const fpath = str(a?.path);
       const where = fpath ? ` in ${fpath}` : "";
       return {
-        title: `find ${str(a?.pattern) ?? "?"}${where}`,
+        title: str(a?.pattern) ? `find ${str(a?.pattern)}${where}` : `find ${NOARGS}`,
         bodyKind: "text",
         body: output,
         preview: output ? `${output.split("\n").filter(Boolean).length} files` : "no matches",

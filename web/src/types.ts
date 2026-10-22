@@ -166,6 +166,8 @@ export interface HistoryMessage {
   text: string;
   thinking?: string;
   name?: string;
+  /** capped tool arguments (valid JSON - capArgsJson shrinks values, never slices) */
+  args_summary?: string;
   is_error?: boolean;
   ts_ms?: number;
 }

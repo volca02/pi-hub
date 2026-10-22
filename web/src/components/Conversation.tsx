@@ -695,7 +695,10 @@ function ToolItem({ item, allSessions }: { item: TranscriptItem; allSessions: Se
       <Collapsible
         defaultOpen={opensOpen}
         summary={
-          <span className="flex min-w-0 items-center gap-1.5">
+          /* flex-1: the summary's own box only ever wraps its content, so an
+           * ml-auto clock inside it hugs the preview text and the clock column
+           * staggers card to card. Fill the row and the clock lands right. */
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
             <Icon kind="wrench" className="size-3 opacity-60" />
             <span
               className="mono truncate text-[11px] font-semibold text-sky-800 dark:text-sky-300"

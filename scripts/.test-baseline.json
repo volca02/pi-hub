@@ -1,9 +1,9 @@
 {
   "tests": {
     "server": 76,
-    "extension": 83,
-    "web": 11
+    "extension": 85,
+    "web": 15
   },
-  "covered": 23,
-  "total": 79
+  "covered": 24,
+  "total": 80
 }
