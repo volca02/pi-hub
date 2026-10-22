@@ -23,6 +23,38 @@ export function truncate(s: string, max: number): string {
 }
 
 /**
+ * Tool arguments seen at tool_execution_start, remembered until the call ends.
+ * The live tool.end frame used to carry output only, which made every tool
+ * card depend on its start frame still being reachable when the browser built
+ * its view - and pi does not deliver them in that order (tool_execution_update
+ * precedes tool_execution_start for most tools, bug83). An end that carries
+ * its own args stands on its own. Bounded, because a session that leaks tool
+ * calls must not grow extension memory with them.
+ */
+export class ToolArgsLedger {
+  private readonly seen = new Map<string, string>();
+  constructor(private readonly max = 512) {}
+  remember(id: string, args: string): void {
+    if (!id) return;
+    while (this.seen.size >= this.max) {
+      const oldest = this.seen.keys().next();
+      if (oldest.done) break;
+      this.seen.delete(oldest.value);
+    }
+    this.seen.set(id, args);
+  }
+  get(id: string): string | undefined {
+    return this.seen.get(id);
+  }
+  forget(id: string): void {
+    this.seen.delete(id);
+  }
+  get size(): number {
+    return this.seen.size;
+  }
+}
+
+/**
  * Fit serialized tool args under a byte budget WITHOUT corrupting them.
  * A raw slice turns the JSON string invalid, and every consumer's parse
  * then falls back to "?" - a heredoc-heavy bash card rendered as "$ ?".
@@ -188,6 +220,8 @@ export interface RegisteredHandlers {
 /** Register all pi.on handlers. Must be called from the extension factory. */
 export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): RegisteredHandlers {
   const index = new MessageIndex();
+  // tool_call_id -> capped args JSON, from start until end (bug83)
+  const toolArgs = new ToolArgsLedger();
   const liveIds = new LiveMessageIds();
 
   const safe =
@@ -409,11 +443,14 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
       } catch {
         args = "{}";
       }
+      const capped = capArgsJson(args, MAX_ARGS_BYTES);
+      const tcId = String(event.toolCallId ?? "");
+      toolArgs.remember(tcId, capped); // the end frame re-uses it (bug83)
       lc.enqueue("tool.start", {
-        tool_call_id: String(event.toolCallId ?? ""),
+        tool_call_id: tcId,
         message_id: index.messageIdFor(String(event.toolCallId ?? "")),
         name: String(event.toolName ?? "tool"),
-        args: capArgsJson(args, MAX_ARGS_BYTES),
+        args: capped,
       });
     }),
   );
@@ -471,6 +508,11 @@ export function registerEventHandlers(pi: ExtensionAPIT, lc: Lifecycle): Registe
         is_error: Boolean(event.isError),
         output: truncate(output, MAX_OUTPUT_BYTES),
       };
+      // args ride along (bug83): an end row whose start row never reached this
+      // browser, or arrived after it, still knows what it was an answer to
+      const knownArgs = toolArgs.get(String(event.toolCallId ?? ""));
+      if (knownArgs) toolEnd.args = knownArgs;
+      toolArgs.forget(String(event.toolCallId ?? ""));
       // Agent tool: pi-subagents stamps result.details.agentId - the join
       // key between this card and the child's own hub session (SubagentPeek)
       const agentId = (event as { result?: { details?: { agentId?: unknown } } }).result?.details
@@ -609,7 +651,9 @@ export function buildSnapshot(
             tool_call_id: tc.id,
             name: tc.name,
             text: "",
-            args_summary: truncate(args, argsCap),
+            // never a raw slice: a corrupted summary is unparseable, and the
+            // web renderer reads args to build the card's title
+            args_summary: capArgsJson(args, argsCap),
             ts_ms: ts,
           });
         }

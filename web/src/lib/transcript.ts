@@ -222,7 +222,23 @@ export function applyEvent(t: Transcript, ev: EventRow): Transcript {
     }
     case "tool.start": {
       const tp = p as unknown as ToolStartPayload;
-      if (findTool(items, tp.tool_call_id)) break;
+      const seen = findTool(items, tp.tool_call_id);
+      if (seen) {
+        /* A start is not always first: pi fires tool_execution_update ahead of
+         * tool_execution_start for most tools (517 of 755 tool calls on prod),
+         * so the update has usually built the item already. The old "duplicate
+         * start" break discarded the frame - and on the live path the start is
+         * the ONLY carrier of args, so every such card read "$ ?" until the
+         * chain row landed a turn later. A late start still gets to fill in
+         * what the update-created item never had. (regression: bug83) */
+        const adopt: Partial<TranscriptItem> = {};
+        if (!seen.args && typeof tp.args === "string" && tp.args) adopt.args = tp.args;
+        if ((!seen.name || seen.name === "tool") && typeof tp.name === "string" && tp.name)
+          adopt.name = tp.name;
+        if (Object.keys(adopt).length)
+          items[items.indexOf(seen)] = { ...seen, ...adopt };
+        break;
+      }
       items.push({
         ...newItem(ev, "tool"),
         toolCallId: tp.tool_call_id,
@@ -418,6 +434,9 @@ function snapshotItems(ev: EventRow, keep: TranscriptItem[]): TranscriptItem[] {
         kind: "tool",
         toolCallId: m.tool_call_id ?? id,
         name: m.name ?? "tool",
+        // a snapshot without args made every cold-opened tool card anonymous
+        // (bug83 again): the summary is capped with capArgsJson, so it parses
+        args: m.args_summary ?? "",
         output: m.text ?? "",
         isError: !!m.is_error,
         toolDone: true,
